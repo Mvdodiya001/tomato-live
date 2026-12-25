@@ -1,0 +1,482 @@
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+from openai import AsyncOpenAI
+from redis.asyncio import Redis
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.errors import AppError
+from app.models import Order, OrderEvent, OrderOffer, Restaurant, Rider, User
+from app.services.geo import compute_order_eta_minutes, get_rider_live_location
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_order_details",
+            "description": "Fetch authoritative order status, payment status, total, timestamps, restaurant name, and assigned rider ID from the database.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "order_id": {"type": "string", "description": "The UUID of the order."}
+                },
+                "required": ["order_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_rider_live_location_and_eta",
+            "description": "Fetch the assigned rider's real-time GPS location, online heartbeat status, and computed ETA in minutes from Redis.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "order_id": {"type": "string", "description": "The UUID of the order."}
+                },
+                "required": ["order_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_order_events_timeline",
+            "description": "Fetch the chronological audit log of order status transitions and dispatch offer attempts/timeouts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "order_id": {"type": "string", "description": "The UUID of the order."}
+                },
+                "required": ["order_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "classify_delay_reason",
+            "description": "Run structured ops delay classification on an order using real stage durations, offer timeout counts, and rider online status.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "order_id": {"type": "string", "description": "The UUID of the order."}
+                },
+                "required": ["order_id"],
+            },
+        },
+    },
+]
+
+SYSTEM_PROMPT = """You are Tomato Live's order support assistant.
+Rules:
+1. ALWAYS call the provided tools to fetch real order state, rider location/ETA, timeline, and delay classification before answering.
+2. NEVER invent, guess, or fabricate an order status, ETA, rider location, or delay reason.
+3. Only state facts directly returned by the tool outputs. If no rider is assigned yet, say so clearly.
+4. Keep answers concise, empathetic, and specific (mention exact order status, ETA if available, and the grounded reason if delayed).
+"""
+
+
+async def tool_get_order_details(db: AsyncSession, order_id: str) -> dict[str, Any]:
+    res = await db.execute(select(Order).where(Order.id == order_id))
+    order = res.scalar_one_or_none()
+    if order is None:
+        return {"error": f"Order '{order_id}' not found"}
+
+    rest_res = await db.execute(select(Restaurant).where(Restaurant.id == order.restaurant_id))
+    restaurant = rest_res.scalar_one_or_none()
+
+    rider_info = None
+    if order.rider_id:
+        rider_res = await db.execute(select(Rider).where(Rider.id == order.rider_id))
+        rider = rider_res.scalar_one_or_none()
+        if rider:
+            rider_info = {
+                "rider_id": rider.id,
+                "is_online": rider.is_online,
+                "active_orders_count": rider.active_orders_count,
+                "capacity": rider.capacity,
+            }
+
+    return {
+        "order_id": order.id,
+        "status": order.status,
+        "payment_status": order.payment_status,
+        "total": order.total,
+        "restaurant_name": restaurant.name if restaurant else order.restaurant_id,
+        "rider": rider_info,
+        "is_batched": order.batch_group_id is not None,
+        "surge_multiplier": order.surge_multiplier,
+        "created_at": order.created_at.isoformat(),
+        "paid_at": order.paid_at.isoformat() if order.paid_at else None,
+        "accepted_at": order.accepted_at.isoformat() if order.accepted_at else None,
+        "ready_at": order.ready_at.isoformat() if order.ready_at else None,
+        "assigned_at": order.assigned_at.isoformat() if order.assigned_at else None,
+        "picked_up_at": order.picked_up_at.isoformat() if order.picked_up_at else None,
+        "delivered_at": order.delivered_at.isoformat() if order.delivered_at else None,
+        "cancelled_at": order.cancelled_at.isoformat() if order.cancelled_at else None,
+    }
+
+
+async def tool_get_rider_live_location_and_eta(
+    db: AsyncSession, redis: Redis, order_id: str
+) -> dict[str, Any]:
+    res = await db.execute(select(Order).where(Order.id == order_id))
+    order = res.scalar_one_or_none()
+    if order is None:
+        return {"error": f"Order '{order_id}' not found"}
+
+    rider_loc = await get_rider_live_location(redis, order.rider_id) if order.rider_id else None
+    eta = compute_order_eta_minutes(order, rider_loc)
+    return {
+        "order_id": order.id,
+        "status": order.status,
+        "rider_id": order.rider_id,
+        "rider_location": rider_loc,
+        "eta_minutes": eta,
+    }
+
+
+async def tool_get_order_events_timeline(db: AsyncSession, order_id: str) -> dict[str, Any]:
+    events_res = await db.execute(
+        select(OrderEvent).where(OrderEvent.order_id == order_id).order_by(OrderEvent.created_at.asc())
+    )
+    events = events_res.scalars().all()
+
+    offers_res = await db.execute(
+        select(OrderOffer).where(OrderOffer.order_id == order_id).order_by(OrderOffer.created_at.asc())
+    )
+    offers = offers_res.scalars().all()
+
+    return {
+        "order_id": order_id,
+        "events": [
+            {
+                "event_type": e.event_type,
+                "actor_role": e.actor_role,
+                "payload": e.payload,
+                "created_at": e.created_at.isoformat(),
+            }
+            for e in events
+        ],
+        "offers": [
+            {
+                "offer_id": o.id,
+                "rider_id": o.rider_id,
+                "status": o.status,
+                "attempt_number": o.attempt_number,
+                "distance_km": o.distance_km,
+                "is_batched": o.is_batched,
+                "expires_at": o.expires_at.isoformat(),
+            }
+            for o in offers
+        ],
+    }
+
+
+async def tool_classify_delay_reason(
+    db: AsyncSession, redis: Redis, order_id: str
+) -> dict[str, Any]:
+    res = await db.execute(select(Order).where(Order.id == order_id))
+    order = res.scalar_one_or_none()
+    if order is None:
+        return {
+            "reason": "ORDER_NOT_FOUND",
+            "severity": "high",
+            "summary": f"Order '{order_id}' was not found.",
+            "evidence": {},
+        }
+
+    now = datetime.now(timezone.utc)
+    offers_res = await db.execute(select(OrderOffer).where(OrderOffer.order_id == order_id))
+    offers = offers_res.scalars().all()
+    expired_offers = sum(1 for o in offers if o.status == "EXPIRED")
+    pending_offers = sum(1 for o in offers if o.status == "PENDING" and o.expires_at > now)
+
+    rider_loc = await get_rider_live_location(redis, order.rider_id) if order.rider_id else None
+    eta = compute_order_eta_minutes(order, rider_loc)
+
+    mins_since_placed = round((now - order.created_at).total_seconds() / 60.0, 1)
+    mins_since_accepted = (
+        round((now - order.accepted_at).total_seconds() / 60.0, 1) if order.accepted_at else None
+    )
+    mins_since_ready = (
+        round((now - order.ready_at).total_seconds() / 60.0, 1) if order.ready_at else None
+    )
+    mins_since_assigned = (
+        round((now - order.assigned_at).total_seconds() / 60.0, 1) if order.assigned_at else None
+    )
+    mins_since_picked_up = (
+        round((now - order.picked_up_at).total_seconds() / 60.0, 1) if order.picked_up_at else None
+    )
+
+    evidence = {
+        "order_status": order.status,
+        "payment_status": order.payment_status,
+        "minutes_since_placed": mins_since_placed,
+        "minutes_since_accepted": mins_since_accepted,
+        "minutes_since_ready": mins_since_ready,
+        "minutes_since_assigned": mins_since_assigned,
+        "minutes_since_picked_up": mins_since_picked_up,
+        "total_offer_attempts": len(offers),
+        "expired_offers_count": expired_offers,
+        "pending_offers_count": pending_offers,
+        "rider_assigned": order.rider_id is not None,
+        "rider_online": rider_loc["online"] if rider_loc else None,
+        "surge_multiplier": order.surge_multiplier,
+        "eta_minutes": eta,
+    }
+
+    if order.status == "DELIVERED":
+        return {
+            "reason": "NO_DELAY",
+            "severity": "none",
+            "summary": "Order has already been delivered.",
+            "evidence": evidence,
+        }
+    if order.status == "CANCELLED":
+        return {
+            "reason": "ORDER_CANCELLED",
+            "severity": "low",
+            "summary": f"Order was cancelled ({order.cancellation_reason or 'no reason specified'}).",
+            "evidence": evidence,
+        }
+    if order.status == "PLACED" and order.payment_status != "PAID":
+        return {
+            "reason": "PAYMENT_PENDING",
+            "severity": "medium" if mins_since_placed > 3 else "low",
+            "summary": "Order is awaiting successful payment confirmation before the restaurant can accept it.",
+            "evidence": evidence,
+        }
+    if order.status == "ACCEPTED":
+        if mins_since_accepted is not None and mins_since_accepted > 15:
+            return {
+                "reason": "RESTAURANT_PREP_DELAY",
+                "severity": "high" if mins_since_accepted > 25 else "medium",
+                "summary": f"Restaurant has been preparing the order for {mins_since_accepted} minutes.",
+                "evidence": evidence,
+            }
+        return {
+            "reason": "NO_DELAY",
+            "severity": "none",
+            "summary": "Restaurant is currently preparing the order within normal prep time.",
+            "evidence": evidence,
+        }
+    if order.status == "READY" and order.rider_id is None:
+        if expired_offers > 0:
+            return {
+                "reason": "DISPATCH_TIMEOUT_RETRIES",
+                "severity": "high" if expired_offers >= 2 else "medium",
+                "summary": f"Order is ready, but {expired_offers} rider offer(s) timed out; dispatch is searching for the next available rider.",
+                "evidence": evidence,
+            }
+        if pending_offers == 0:
+            return {
+                "reason": "NO_RIDER_AVAILABLE",
+                "severity": "high" if (mins_since_ready or 0) > 5 else "medium",
+                "summary": "Order is ready at the restaurant, awaiting an available online rider nearby.",
+                "evidence": evidence,
+            }
+        return {
+            "reason": "DISPATCH_IN_PROGRESS",
+            "severity": "low",
+            "summary": "Order is ready and an active offer has been sent to a nearby rider.",
+            "evidence": evidence,
+        }
+    if order.rider_id is not None and rider_loc is not None and not rider_loc.get("online", True):
+        return {
+            "reason": "RIDER_OFFLINE",
+            "severity": "high",
+            "summary": "Assigned rider has not sent a GPS ping in over 60 seconds and is currently offline.",
+            "evidence": evidence,
+        }
+    if order.status == "READY" and order.rider_id is not None:
+        if mins_since_assigned is not None and mins_since_assigned > 10:
+            return {
+                "reason": "RIDER_PICKUP_DELAY",
+                "severity": "medium",
+                "summary": f"Rider was assigned {mins_since_assigned} minutes ago and has not picked up the order yet.",
+                "evidence": evidence,
+            }
+        return {
+            "reason": "NO_DELAY",
+            "severity": "none",
+            "summary": "Rider is assigned and heading to the restaurant for pickup.",
+            "evidence": evidence,
+        }
+    if order.status == "PICKED_UP":
+        if mins_since_picked_up is not None and mins_since_picked_up > 25:
+            return {
+                "reason": "TRAFFIC_OR_TRANSIT_DELAY",
+                "severity": "medium",
+                "summary": f"Order has been in transit for {mins_since_picked_up} minutes; estimated arrival in {eta} minutes.",
+                "evidence": evidence,
+            }
+        return {
+            "reason": "NO_DELAY",
+            "severity": "none",
+            "summary": f"Order is picked up and on the way (ETA: {eta} minutes).",
+            "evidence": evidence,
+        }
+
+    return {
+        "reason": "NO_DELAY",
+        "severity": "none",
+        "summary": "Order is progressing normally.",
+        "evidence": evidence,
+    }
+
+
+def _synthesize_grounded_fallback(
+    question: str,
+    details: dict[str, Any],
+    loc_eta: dict[str, Any],
+    delay: dict[str, Any],
+) -> str:
+    status = details["status"]
+    eta = loc_eta.get("eta_minutes")
+    rider_id = details["rider"]["rider_id"] if details.get("rider") else None
+    q_lower = question.lower()
+
+    parts = [f"Your order {details['order_id']} is currently {status} (payment: {details['payment_status']})."]
+    if rider_id:
+        rider_loc = loc_eta.get("rider_location")
+        if rider_loc:
+            online_str = "online" if rider_loc.get("online") else "currently offline"
+            parts.append(
+                f"Rider {rider_id} is assigned ({online_str}, last seen at {rider_loc['lat']:.4f}, {rider_loc['lng']:.4f})."
+            )
+        else:
+            parts.append(f"Rider {rider_id} is assigned.")
+    elif status in ("PLACED", "ACCEPTED", "READY"):
+        parts.append("No rider has been assigned yet.")
+
+    if eta is not None and status not in ("DELIVERED", "CANCELLED"):
+        parts.append(f"Current estimated arrival is {eta} minutes.")
+
+    if "late" in q_lower or "delay" in q_lower or "why" in q_lower or delay["reason"] != "NO_DELAY":
+        parts.append(f"Ops status ({delay['reason']}): {delay['summary']}")
+
+    return " ".join(parts)
+
+
+async def answer_support_question(
+    db: AsyncSession,
+    redis: Redis,
+    user: User,
+    question: str,
+    order_id: str | None = None,
+) -> dict[str, Any]:
+    # Resolve order_id if omitted (latest order for customer)
+    target_order_id = order_id
+    if not target_order_id:
+        latest_res = await db.execute(
+            select(Order).where(Order.customer_id == user.id).order_by(Order.created_at.desc()).limit(1)
+        )
+        latest = latest_res.scalar_one_or_none()
+        if latest is None:
+            raise AppError(404, "ORDER_NOT_FOUND", "No order_id provided and no recent orders found for user")
+        target_order_id = latest.id
+
+    order_res = await db.execute(select(Order).where(Order.id == target_order_id))
+    order = order_res.scalar_one_or_none()
+    if order is None:
+        raise AppError(404, "ORDER_NOT_FOUND", f"Order '{target_order_id}' not found")
+
+    if user.role == "customer" and order.customer_id != user.id:
+        raise AppError(403, "FORBIDDEN_ORDER_ACCESS", "You can only ask support about your own orders")
+
+    # Always run grounded tools so structured fields can never be hallucinated
+    details = await tool_get_order_details(db, target_order_id)
+    loc_eta = await tool_get_rider_live_location_and_eta(db, redis, target_order_id)
+    delay = await tool_classify_delay_reason(db, redis, target_order_id)
+    tools_used: list[str] = [
+        "get_order_details",
+        "get_rider_live_location_and_eta",
+        "classify_delay_reason",
+    ]
+
+    settings = get_settings()
+    answer_text: str | None = None
+    model_used = "grounded-tool-synthesizer"
+
+    if settings.effective_llm_api_key:
+        try:
+            client = AsyncOpenAI(
+                api_key=settings.effective_llm_api_key,
+                base_url=settings.llm_base_url,
+                timeout=settings.llm_timeout_seconds,
+            )
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": f"Order ID: {target_order_id}\nCustomer question: {question}",
+                },
+            ]
+
+            for _ in range(4):
+                resp = await client.chat.completions.create(
+                    model=settings.llm_model,
+                    messages=messages,
+                    tools=TOOL_DEFINITIONS,
+                    tool_choice="auto",
+                    temperature=0.1,
+                )
+                msg = resp.choices[0].message
+                if msg.tool_calls:
+                    messages.append(msg.model_dump(exclude_none=True))
+                    for tc in msg.tool_calls:
+                        fn_name = tc.function.name
+                        try:
+                            args = json.loads(tc.function.arguments or "{}")
+                        except json.JSONDecodeError:
+                            args = {}
+                        oid = args.get("order_id", target_order_id)
+                        if fn_name not in tools_used:
+                            tools_used.append(fn_name)
+
+                        if fn_name == "get_order_details":
+                            result = await tool_get_order_details(db, oid)
+                        elif fn_name == "get_rider_live_location_and_eta":
+                            result = await tool_get_rider_live_location_and_eta(db, redis, oid)
+                        elif fn_name == "get_order_events_timeline":
+                            result = await tool_get_order_events_timeline(db, oid)
+                        elif fn_name == "classify_delay_reason":
+                            result = await tool_classify_delay_reason(db, redis, oid)
+                        else:
+                            result = {"error": f"Unknown tool '{fn_name}'"}
+
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": fn_name,
+                                "content": json.dumps(result),
+                            }
+                        )
+                else:
+                    if msg.content:
+                        answer_text = msg.content.strip()
+                        model_used = settings.llm_model
+                    break
+        except Exception:
+            # Resilient fallback to deterministic tool-grounded response if LLM API fails
+            answer_text = None
+
+    if not answer_text:
+        answer_text = _synthesize_grounded_fallback(question, details, loc_eta, delay)
+
+    return {
+        "answer": answer_text,
+        "order_id": target_order_id,
+        "grounded_status": details["status"],
+        "payment_status": details["payment_status"],
+        "eta_minutes": loc_eta.get("eta_minutes"),
+        "delay_classification": delay,
+        "tools_used": tools_used,
+        "model_used": model_used,
+    }

@@ -1,0 +1,245 @@
+import math
+import time
+from typing import Any
+
+from redis.asyncio import Redis
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.models import Order, Rider
+
+RIDERS_GEO_KEY = "riders:geo"
+RIDERS_LAST_SEEN_KEY = "riders:last_seen"
+RIDER_META_PREFIX = "rider:meta:"
+RIDER_ONLINE_PREFIX = "rider:online:"
+SURGE_ZONE_PREFIX = "surge:zone:"
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    r = 6371.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lng2 - lng1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+
+def _zone_key(lat: float, lng: float) -> str:
+    # ~2.2 km grid buckets (0.02 deg)
+    glat = round(lat / 0.02) * 0.02
+    glng = round(lng / 0.02) * 0.02
+    return f"{SURGE_ZONE_PREFIX}{glat:.2f}:{glng:.2f}"
+
+
+async def record_rider_location(
+    redis: Redis,
+    rider_id: str,
+    lat: float,
+    lng: float,
+    speed_kmh: float | None = None,
+    heading: float | None = None,
+) -> dict[str, Any]:
+    settings = get_settings()
+    now_ts = time.time()
+    meta_key = f"{RIDER_META_PREFIX}{rider_id}"
+    online_key = f"{RIDER_ONLINE_PREFIX}{rider_id}"
+
+    mapping = {
+        "lat": str(lat),
+        "lng": str(lng),
+        "updated_at": str(now_ts),
+        "speed_kmh": str(speed_kmh if speed_kmh is not None else 22.0),
+        "heading": str(heading if heading is not None else 0.0),
+    }
+
+    async with redis.pipeline(transaction=False) as pipe:
+        pipe.geoadd(RIDERS_GEO_KEY, (lng, lat, rider_id))
+        pipe.hset(meta_key, mapping=mapping)
+        pipe.expire(meta_key, 3600)
+        pipe.set(online_key, "1", ex=settings.rider_offline_seconds)
+        pipe.zadd(RIDERS_LAST_SEEN_KEY, {rider_id: now_ts})
+        await pipe.execute()
+
+    return {
+        "lat": lat,
+        "lng": lng,
+        "speed_kmh": speed_kmh if speed_kmh is not None else 22.0,
+        "heading": heading if heading is not None else 0.0,
+        "updated_at": now_ts,
+        "online": True,
+    }
+
+
+async def is_rider_online(redis: Redis, rider_id: str) -> bool:
+    return bool(await redis.exists(f"{RIDER_ONLINE_PREFIX}{rider_id}"))
+
+
+async def get_rider_live_location(redis: Redis, rider_id: str) -> dict[str, Any] | None:
+    meta_key = f"{RIDER_META_PREFIX}{rider_id}"
+    online_key = f"{RIDER_ONLINE_PREFIX}{rider_id}"
+    async with redis.pipeline(transaction=False) as pipe:
+        pipe.hgetall(meta_key)
+        pipe.exists(online_key)
+        meta, online = await pipe.execute()
+
+    if not meta:
+        return None
+
+    updated_at = float(meta.get("updated_at", 0.0))
+    return {
+        "lat": float(meta["lat"]),
+        "lng": float(meta["lng"]),
+        "speed_kmh": float(meta.get("speed_kmh", 22.0)),
+        "heading": float(meta.get("heading", 0.0)),
+        "updated_at": updated_at,
+        "seconds_since_ping": round(max(0.0, time.time() - updated_at), 1),
+        "online": bool(online),
+    }
+
+
+async def find_nearest_online_riders(
+    redis: Redis,
+    lat: float,
+    lng: float,
+    radius_km: float,
+    count: int = 50,
+) -> list[tuple[str, float]]:
+    """
+    Query Redis GEO index for riders within radius_km sorted by distance,
+    filtering out riders whose 60s online TTL has expired.
+    """
+    results = await redis.geosearch(
+        RIDERS_GEO_KEY,
+        longitude=lng,
+        latitude=lat,
+        radius=radius_km,
+        unit="km",
+        sort="ASC",
+        count=count,
+        withdist=True,
+    )
+    if not results:
+        return []
+
+    rider_ids = [r[0] for r in results]
+    async with redis.pipeline(transaction=False) as pipe:
+        for rid in rider_ids:
+            pipe.exists(f"{RIDER_ONLINE_PREFIX}{rid}")
+        online_flags = await pipe.execute()
+
+    online_riders: list[tuple[str, float]] = []
+    stale_ids: list[str] = []
+    for (rid, dist_km), is_on in zip(results, online_flags):
+        if is_on:
+            online_riders.append((rid, float(dist_km)))
+        else:
+            stale_ids.append(rid)
+
+    # Lazily prune expired riders from GEO index
+    if stale_ids:
+        await redis.zrem(RIDERS_GEO_KEY, *stale_ids)
+
+    return online_riders
+
+
+async def sweep_offline_riders(redis: Redis, db: AsyncSession) -> list[str]:
+    """Remove riders silent for > RIDER_OFFLINE_SECONDS from GEO index and mark offline in DB."""
+    settings = get_settings()
+    cutoff = time.time() - settings.rider_offline_seconds
+    stale_ids: list[str] = await redis.zrangebyscore(RIDERS_LAST_SEEN_KEY, "-inf", cutoff)
+    if not stale_ids:
+        return []
+
+    async with redis.pipeline(transaction=False) as pipe:
+        pipe.zrem(RIDERS_GEO_KEY, *stale_ids)
+        pipe.zrem(RIDERS_LAST_SEEN_KEY, *stale_ids)
+        await pipe.execute()
+
+    await db.execute(update(Rider).where(Rider.id.in_(stale_ids)).values(is_online=False))
+    await db.commit()
+    return stale_ids
+
+
+async def record_demand_ping(redis: Redis, lat: float, lng: float, order_id: str) -> None:
+    now = time.time()
+    zkey = _zone_key(lat, lng)
+    async with redis.pipeline(transaction=False) as pipe:
+        pipe.zadd(zkey, {order_id: now})
+        pipe.zremrangebyscore(zkey, "-inf", now - 900)  # 15-minute window
+        pipe.expire(zkey, 1200)
+        await pipe.execute()
+
+
+async def get_zone_surge_info(
+    redis: Redis,
+    lat: float,
+    lng: float,
+    radius_km: float = 5.0,
+) -> dict[str, Any]:
+    now = time.time()
+    zkey = _zone_key(lat, lng)
+    await redis.zremrangebyscore(zkey, "-inf", now - 900)
+    recent_orders = int(await redis.zcard(zkey))
+    online_riders = await find_nearest_online_riders(redis, lat, lng, radius_km=radius_km, count=200)
+    supply = len(online_riders)
+
+    ratio = recent_orders / max(supply, 1)
+    if ratio >= 3.0:
+        multiplier = 2.0
+        level = "extreme"
+    elif ratio >= 2.0:
+        multiplier = 1.5
+        level = "high"
+    elif ratio >= 1.2:
+        multiplier = 1.25
+        level = "moderate"
+    else:
+        multiplier = 1.0
+        level = "normal"
+
+    return {
+        "zone_key": zkey,
+        "recent_orders_15m": recent_orders,
+        "online_riders_nearby": supply,
+        "demand_supply_ratio": round(ratio, 2),
+        "surge_multiplier": multiplier,
+        "surge_level": level,
+    }
+
+
+def compute_order_eta_minutes(order: Order, rider_loc: dict[str, Any] | None) -> float | None:
+    if order.status in ("DELIVERED", "CANCELLED"):
+        return 0.0
+
+    road_factor = 1.3
+    default_speed_kmh = 22.0
+
+    if rider_loc is not None:
+        raw_speed = float(rider_loc.get("speed_kmh") or default_speed_kmh)
+        speed_kmh = max(12.0, min(45.0, raw_speed))
+        rlat = float(rider_loc["lat"])
+        rlng = float(rider_loc["lng"])
+
+        if order.status == "PICKED_UP":
+            dist_km = haversine_km(rlat, rlng, order.dropoff_lat, order.dropoff_lng) * road_factor
+            eta = (dist_km / speed_kmh) * 60.0 + 1.0
+            return round(max(1.0, eta), 1)
+        else:
+            to_pickup_km = haversine_km(rlat, rlng, order.pickup_lat, order.pickup_lng) * road_factor
+            to_dropoff_km = (
+                haversine_km(order.pickup_lat, order.pickup_lng, order.dropoff_lat, order.dropoff_lng)
+                * road_factor
+            )
+            eta = ((to_pickup_km + to_dropoff_km) / speed_kmh) * 60.0 + 3.0
+            return round(max(2.0, eta), 1)
+
+    # Fallback before rider assignment
+    trip_km = (
+        haversine_km(order.pickup_lat, order.pickup_lng, order.dropoff_lat, order.dropoff_lng)
+        * road_factor
+    )
+    base_minutes = (trip_km / default_speed_kmh) * 60.0
+    prep_buffer = 8.0 if order.status in ("PLACED", "ACCEPTED") else 4.0
+    return round(max(3.0, base_minutes + prep_buffer), 1)

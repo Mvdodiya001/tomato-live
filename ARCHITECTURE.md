@@ -1,0 +1,76 @@
+# Tomato Live — System Architecture
+
+## High-Level Architecture
+
+```mermaid
+flowchart LR
+    Client["Customers / Restaurants / Riders"] --> API["FastAPI API Server\n(Auth, Orders, Locations, Webhooks, AI Support)"]
+    Pay["Payment Provider"] -->|"HMAC-SHA256 Webhook"| API
+
+    API -->|"ACID Txns & Row Locks"| PG[("PostgreSQL 16\nOrders, Riders, Offers,\nEvents, Idempotency")]
+    API -->|"GEOADD / PubSub / Rate Limit"| Redis[("Redis 7\nGEO Index, 60s TTL,\nPub/Sub, arq Queue")]
+    API -->|"Enqueue dispatch_order"| Redis
+
+    Redis -->|"Dequeue Jobs + 30s Timeout"| Worker["arq Async Dispatch Worker\n(Nearest Rider, Batching,\nSurge, Offline Sweep)"]
+    Worker -->|"Offers & Timeouts"| PG
+    Worker -->|"GEOSEARCH & Surge"| Redis
+
+    API -->|"SSE / WebSocket"| Track["Live Order Tracking\n(order:track:<id>)"]
+    Redis -.->|"Pub/Sub Fanout"| Track
+
+    API -->|"Tool Calls (DB + Redis)"| LLM["Meta Model API\n(api.meta.ai/v1)"]
+```
+
+---
+
+## Data Model (PostgreSQL + Redis)
+
+### PostgreSQL (Source of Truth & ACID Invariants)
+- **`users`**: `id`, `email`, `password_hash`, `role` (`customer|restaurant|rider|admin`), `name`.
+- **`restaurants`**: `id` (FK → `users.id`), `name`, `lat`, `lng`.
+- **`riders`**: `id` (FK → `users.id`), `capacity`, `active_orders_count`, `is_online`, `last_lat`, `last_lng`, `last_seen_at`.
+  - **DB-level invariant**: `CHECK (active_orders_count >= 0 AND active_orders_count <= capacity)`.
+- **`orders`**: `id`, `customer_id`, `restaurant_id`, `rider_id`, `status`, `payment_status`, `items` (JSONB), `total`, pickup/dropoff coords, `batch_group_id`, `surge_multiplier`, stage timestamps (`created_at`, `paid_at`, `accepted_at`, `ready_at`, `assigned_at`, `picked_up_at`, `delivered_at`, `cancelled_at`).
+- **`order_offers`**: `id`, `order_id`, `rider_id`, `status` (`PENDING|ACCEPTED|EXPIRED|REJECTED|CANCELLED`), `attempt_number`, `distance_km`, `is_batched`, `surge_multiplier`, `expires_at`.
+  - **DB-level invariant**: Partial unique index `UNIQUE (order_id) WHERE status = 'PENDING'` guarantees at most one active offer per order at any moment, even under parallel dispatch workers.
+- **`order_events`**: Immutable audit timeline of every state transition, payment event, and dispatch offer/expiry (powers M7 AI Support grounding & delay classification).
+- **`idempotency_keys`**: `key` (PK), `user_id`, `request_hash`, `response_status`, `response_body`, `order_id`.
+- **`processed_webhooks`**: `event_id` (PK), `event_type`, `order_id`, `payload`, `processed_at`.
+
+### Redis (Hot Geospatial & Realtime Layer)
+- **`riders:geo`** (GEO / ZSET): Active online rider coordinates for $O(\log N + M)$ `GEOSEARCH BYRADIUS`.
+- **`rider:online:<id>`** (STRING with `EX 60`): Heartbeat TTL; silent riders automatically expire after 60 seconds.
+- **`rider:meta:<id>`** (HASH): Latest `lat`, `lng`, `speed_kmh`, `heading`, `updated_at`.
+- **`riders:last_seen`** (ZSET): Scored by Unix timestamp so the worker's 15-second cron sweep prunes stale riders from `riders:geo` and updates Postgres `is_online = false`.
+- **`order:track:<order_id>`** (Pub/Sub): Real-time fanout of `status_update`, `rider_assigned`, and `rider_location` + ETA events to SSE and WebSocket clients.
+- **`surge:zone:<grid_lat>:<grid_lng>`** (ZSET): 15-minute sliding window of order demand per ~2.2 km grid cell.
+- **`rl:<bucket>:<identity>`** (ZSET): Sliding-window rate-limiter counters.
+
+---
+
+## Key Concurrency & Scaling Design (Walkthrough Deep Dive)
+
+### 1. How Double Assignment and Capacity Overflow Are Prevented
+Three layers of defense work together:
+1. **Single Active Offer per Order**: A PostgreSQL partial unique index (`UNIQUE(order_id) WHERE status = 'PENDING'`) ensures that even if two dispatch jobs race for the same `READY` order, only one `PENDING` offer can be committed.
+2. **Deterministic Row-Level Locking on Accept (`accept_offer_atomic`)**: Inside a single PostgreSQL transaction, rows are always locked in the same order — `Rider (FOR UPDATE)` → `Order (FOR UPDATE)` → `OrderOffer (FOR UPDATE)` — which prevents deadlocks while serializing concurrent accepts for either the same order or the same rider.
+3. **Database `CHECK` Constraints**: `CHECK (active_orders_count <= capacity)` acts as a final safety net inside PostgreSQL so no bug or race can ever push a rider over capacity.
+
+### 2. What Happens When a Rider Accepts After the 30-Second Timeout
+- Every `OrderOffer` has an authoritative `expires_at = created_at + 30s` timestamp.
+- When `dispatch_order` creates an offer, it enqueues a delayed `arq` job `check_offer_timeout(offer_id)` with `_defer_by=30`.
+- Even if a rider calls `POST /api/riders/:id/offers/:offerId/accept` at `t = 30.1s` **before** the delayed timeout worker has executed, `accept_offer_atomic` explicitly checks `if offer.expires_at <= now()` inside the `FOR UPDATE` transaction, marks the offer `EXPIRED`, commits, and returns `409 Conflict (OFFER_EXPIRED)`.
+- When `check_offer_timeout` runs, it atomically expires the offer (if still `PENDING`) and re-enqueues `dispatch_order(order_id)`, which excludes all previously attempted `rider_id`s and offers the order to the next nearest eligible rider.
+
+### 3. How High-Frequency Location Writes Scale (50,000 Orders/Day)
+- At 50,000 orders/day (~3,500–5,000 peak concurrent riders pinging every 5 seconds ≈ 700–1,000 writes/sec), writing every GPS ping directly to a relational spatial index would create heavy write amplification and vacuum pressure.
+- Instead, `POST /api/riders/:id/location` pipelines all hot-path updates into **a single Redis round-trip** (`GEOADD`, `HSET`, `SET ... EX 60`, `ZADD`), keeping median write latency in the low single-digit milliseconds.
+- `GEOSEARCH` reads exclusively from Redis memory, and offline detection uses native Redis key TTL (`EX 60`) plus a lightweight background sweep rather than polling Postgres.
+- Scaling further is straightforward: shard `riders:geo` by city/geohash prefix and batch/debounce Postgres `last_lat/last_lng` persistence if rider fleets grow to 50k+ concurrent riders.
+
+---
+
+## Trade-Offs
+- **SSE + WebSocket over Redis Pub/Sub**: Simple, horizontally scalable across multiple FastAPI workers; trade-off is at-most-once delivery for live pings (mitigated by sending a full DB+Redis `snapshot` immediately on every connect/reconnect).
+- **Single-Offer Sequential Dispatch vs. Broadcast Auctions**: Offering to one best-scored rider at a time (30s window) prevents rider UX frustration from "offer vanished" races and naturally enforces zero double assignment, at the cost of a 30s wait if a rider ignores an offer.
+- **Grounded AI Support with Deterministic Fallback**: Every `POST /api/support/ask` call executes real DB/Redis tools (`get_order_details`, `get_rider_live_location_and_eta`, `classify_delay_reason`). If the configured Meta Llama API is reachable, it generates natural language strictly from tool results; if the upstream LLM is unavailable or unconfigured, a deterministic tool-grounded synthesizer answers without ever hallucinating order state.

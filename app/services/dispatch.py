@@ -1,0 +1,434 @@
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from arq.connections import ArqRedis
+from redis.asyncio import Redis
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.errors import AppError
+from app.models import Order, OrderEvent, OrderOffer, Rider
+from app.services.geo import (
+    compute_order_eta_minutes,
+    find_nearest_online_riders,
+    get_rider_live_location,
+    get_zone_surge_info,
+    haversine_km,
+)
+from app.services.tracking import publish_order_event
+
+
+async def _find_batchable_order(
+    db: AsyncSession,
+    rider_id: str,
+    new_order: Order,
+) -> Order | None:
+    """
+    Bonus: Check if a rider already has an active READY/PICKED_UP order whose pickup
+    and dropoff are along the same route as `new_order`.
+    """
+    settings = get_settings()
+    res = await db.execute(
+        select(Order).where(
+            Order.rider_id == rider_id,
+            Order.status.in_(["READY", "PICKED_UP"]),
+        )
+    )
+    active_orders = res.scalars().all()
+    for existing in active_orders:
+        pickup_dist = haversine_km(
+            existing.pickup_lat, existing.pickup_lng, new_order.pickup_lat, new_order.pickup_lng
+        )
+        dropoff_dist = haversine_km(
+            existing.dropoff_lat, existing.dropoff_lng, new_order.dropoff_lat, new_order.dropoff_lng
+        )
+        if (
+            pickup_dist <= settings.batching_max_pickup_distance_km
+            and dropoff_dist <= settings.batching_max_dropoff_distance_km
+        ):
+            return existing
+    return None
+
+
+async def dispatch_order_job(
+    db: AsyncSession,
+    redis: Redis,
+    arq_pool: ArqRedis | None,
+    order_id: str,
+    retry_count: int = 0,
+) -> dict[str, Any]:
+    """
+    Async dispatch worker logic (M4 + Bonus batching & surge-aware assignment).
+    Never runs inside the HTTP request.
+    """
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+
+    order_res = await db.execute(select(Order).where(Order.id == order_id))
+    order = order_res.scalar_one_or_none()
+    if order is None:
+        return {"status": "not_found", "order_id": order_id}
+
+    if order.status != "READY" or order.rider_id is not None:
+        return {"status": "skipped", "order_id": order_id, "order_status": order.status, "rider_id": order.rider_id}
+
+    # Expire any stale pending offers for this order
+    await db.execute(
+        update(OrderOffer)
+        .where(
+            OrderOffer.order_id == order_id,
+            OrderOffer.status == "PENDING",
+            OrderOffer.expires_at <= now,
+        )
+        .values(status="EXPIRED", responded_at=now)
+    )
+    await db.commit()
+
+    # Check if an active (non-expired) pending offer already exists
+    active_offer_res = await db.execute(
+        select(OrderOffer).where(
+            OrderOffer.order_id == order_id,
+            OrderOffer.status == "PENDING",
+            OrderOffer.expires_at > now,
+        )
+    )
+    active_offer = active_offer_res.scalar_one_or_none()
+    if active_offer is not None:
+        return {"status": "offer_already_pending", "offer_id": active_offer.id, "order_id": order_id}
+
+    # Gather riders already offered this order (expired/rejected) so we move to the next rider
+    prev_res = await db.execute(select(OrderOffer).where(OrderOffer.order_id == order_id))
+    prev_offers = prev_res.scalars().all()
+    tried_rider_ids = {o.rider_id for o in prev_offers}
+    attempt_number = len(prev_offers) + 1
+
+    # Bonus: Surge-aware zone multiplier & dynamic radius expansion
+    surge_info = await get_zone_surge_info(redis, order.pickup_lat, order.pickup_lng)
+    surge_multiplier = surge_info["surge_multiplier"]
+
+    radii = [
+        settings.dispatch_initial_radius_km * (1.25 if surge_multiplier > 1.2 else 1.0),
+        settings.dispatch_initial_radius_km * 2.5,
+        settings.dispatch_max_radius_km,
+    ]
+
+    candidate_pairs: list[tuple[str, float]] = []
+    for radius_km in radii:
+        nearby = await find_nearest_online_riders(
+            redis, order.pickup_lat, order.pickup_lng, radius_km=radius_km, count=100
+        )
+        filtered = [(rid, dist) for rid, dist in nearby if rid not in tried_rider_ids]
+        if filtered:
+            candidate_pairs = filtered
+            break
+
+    if not candidate_pairs:
+        # Retry in 5s up to 12 times if no online riders are nearby yet
+        if arq_pool is not None and retry_count < 12:
+            await arq_pool.enqueue_job(
+                "dispatch_order",
+                order_id,
+                retry_count + 1,
+                _defer_by=5,
+            )
+        return {"status": "no_riders_available", "order_id": order_id, "retry_count": retry_count}
+
+    candidate_ids = [rid for rid, _ in candidate_pairs]
+    dist_map = {rid: dist for rid, dist in candidate_pairs}
+
+    riders_res = await db.execute(
+        select(Rider).where(
+            Rider.id.in_(candidate_ids),
+            Rider.active_orders_count < Rider.capacity,
+        )
+    )
+    eligible_riders = riders_res.scalars().all()
+    if not eligible_riders:
+        if arq_pool is not None and retry_count < 12:
+            await arq_pool.enqueue_job(
+                "dispatch_order",
+                order_id,
+                retry_count + 1,
+                _defer_by=5,
+            )
+        return {"status": "no_capacity_available", "order_id": order_id, "retry_count": retry_count}
+
+    # Score candidates: nearest distance + route batching bonus + surge preference
+    scored: list[tuple[float, Rider, float, bool]] = []
+    for rider in eligible_riders:
+        dist_km = dist_map[rider.id]
+        is_batched = False
+        effective_score = dist_km
+
+        if rider.active_orders_count > 0:
+            batch_match = await _find_batchable_order(db, rider.id, order)
+            if batch_match is not None:
+                is_batched = True
+                # Reward route-compatible batching, even more during surge
+                effective_score -= 1.2 * surge_multiplier
+            else:
+                # Slight penalty for non-batched busy rider so idle nearby riders go first
+                effective_score += 1.5
+        elif surge_multiplier >= 1.5 and rider.capacity >= 2:
+            # Under high surge, slightly prefer higher-capacity riders who can later batch
+            effective_score -= 0.25
+
+        scored.append((effective_score, rider, dist_km, is_batched))
+
+    scored.sort(key=lambda item: item[0])
+    _, best_rider, best_dist_km, best_is_batched = scored[0]
+
+    expires_at = now + timedelta(seconds=settings.offer_timeout_seconds)
+    offer = OrderOffer(
+        order_id=order.id,
+        rider_id=best_rider.id,
+        status="PENDING",
+        attempt_number=attempt_number,
+        distance_km=round(best_dist_km, 3),
+        is_batched=best_is_batched,
+        surge_multiplier=surge_multiplier,
+        expires_at=expires_at,
+    )
+    try:
+        db.add(offer)
+        # Persist surge multiplier on the order
+        await db.execute(
+            update(Order).where(Order.id == order.id).values(surge_multiplier=surge_multiplier)
+        )
+        db.add(
+            OrderEvent(
+                order_id=order.id,
+                event_type="OFFER_SENT",
+                actor_id=best_rider.id,
+                actor_role="rider",
+                payload={
+                    "offer_id": offer.id,
+                    "rider_id": best_rider.id,
+                    "attempt": attempt_number,
+                    "distance_km": round(best_dist_km, 3),
+                    "is_batched": best_is_batched,
+                    "surge_multiplier": surge_multiplier,
+                    "expires_at": expires_at.isoformat(),
+                },
+            )
+        )
+        await db.commit()
+    except IntegrityError:
+        # Partial unique index ix_order_offers_one_pending_per_order prevented duplicate concurrent offer
+        await db.rollback()
+        return {"status": "concurrent_offer_already_created", "order_id": order_id}
+
+    if arq_pool is not None:
+        await arq_pool.enqueue_job(
+            "check_offer_timeout",
+            offer.id,
+            _defer_by=settings.offer_timeout_seconds,
+        )
+
+    return {
+        "status": "offer_created",
+        "offer_id": offer.id,
+        "order_id": order.id,
+        "rider_id": best_rider.id,
+        "distance_km": round(best_dist_km, 3),
+        "is_batched": best_is_batched,
+        "surge_multiplier": surge_multiplier,
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+async def check_offer_timeout_job(
+    db: AsyncSession,
+    redis: Redis,
+    arq_pool: ArqRedis | None,
+    offer_id: str,
+) -> dict[str, Any]:
+    """
+    Runs 30s after an offer is created. If still PENDING and expired, marks EXPIRED
+    and triggers dispatch_order to offer the order to the next nearest rider.
+    """
+    now = datetime.now(timezone.utc)
+    res = await db.execute(select(OrderOffer).where(OrderOffer.id == offer_id).with_for_update())
+    offer = res.scalar_one_or_none()
+    if offer is None:
+        return {"status": "not_found", "offer_id": offer_id}
+
+    if offer.status != "PENDING":
+        return {"status": "already_resolved", "offer_id": offer_id, "offer_status": offer.status}
+
+    if offer.expires_at > now:
+        return {"status": "not_expired_yet", "offer_id": offer_id}
+
+    offer.status = "EXPIRED"
+    offer.responded_at = now
+    db.add(
+        OrderEvent(
+            order_id=offer.order_id,
+            event_type="OFFER_EXPIRED",
+            actor_id=offer.rider_id,
+            actor_role="rider",
+            payload={"offer_id": offer.id, "attempt": offer.attempt_number},
+        )
+    )
+    await db.commit()
+
+    if arq_pool is not None:
+        await arq_pool.enqueue_job("dispatch_order", offer.order_id, 0)
+
+    return {"status": "expired_and_requeued", "offer_id": offer_id, "order_id": offer.order_id}
+
+
+async def accept_offer_atomic(
+    db: AsyncSession,
+    redis: Redis,
+    rider_id: str,
+    offer_id: str,
+) -> dict[str, Any]:
+    """
+    Concurrency-safe offer acceptance using deterministic row-level locks (FOR UPDATE):
+    1. Lock Rider row -> 2. Lock Order row -> 3. Lock OrderOffer row.
+    Prevents double assignment AND guarantees active_orders_count <= capacity.
+    """
+    now = datetime.now(timezone.utc)
+
+    # Initial unlocked lookup to obtain order_id and verify rider ownership
+    peek_res = await db.execute(select(OrderOffer).where(OrderOffer.id == offer_id))
+    peek_offer = peek_res.scalar_one_or_none()
+    if peek_offer is None:
+        raise AppError(404, "OFFER_NOT_FOUND", f"Offer '{offer_id}' not found")
+    if peek_offer.rider_id != rider_id:
+        raise AppError(403, "FORBIDDEN_OFFER", "This offer does not belong to the specified rider")
+
+    order_id = peek_offer.order_id
+
+    # Deterministic lock ordering: Rider -> Order -> OrderOffer (prevents deadlocks)
+    rider_res = await db.execute(select(Rider).where(Rider.id == rider_id).with_for_update())
+    rider = rider_res.scalar_one_or_none()
+    if rider is None:
+        raise AppError(404, "RIDER_NOT_FOUND", f"Rider '{rider_id}' not found")
+
+    order_res = await db.execute(select(Order).where(Order.id == order_id).with_for_update())
+    order = order_res.scalar_one_or_none()
+    if order is None:
+        raise AppError(404, "ORDER_NOT_FOUND", f"Order '{order_id}' not found")
+
+    offer_res = await db.execute(select(OrderOffer).where(OrderOffer.id == offer_id).with_for_update())
+    offer = offer_res.scalar_one_or_none()
+    assert offer is not None
+
+    if offer.status != "PENDING":
+        raise AppError(
+            409,
+            f"OFFER_{offer.status}",
+            f"Offer is no longer pending (current status: {offer.status})",
+        )
+
+    if offer.expires_at <= now:
+        offer.status = "EXPIRED"
+        offer.responded_at = now
+        db.add(
+            OrderEvent(
+                order_id=order.id,
+                event_type="OFFER_EXPIRED",
+                actor_id=rider.id,
+                actor_role="rider",
+                payload={"offer_id": offer.id, "reason": "accepted_after_timeout"},
+            )
+        )
+        await db.commit()
+        raise AppError(409, "OFFER_EXPIRED", "Offer has expired and can no longer be accepted")
+
+    if order.rider_id is not None:
+        offer.status = "CANCELLED"
+        offer.responded_at = now
+        await db.commit()
+        raise AppError(409, "ORDER_ALREADY_ASSIGNED", "Order has already been assigned to another rider")
+
+    if order.status != "READY":
+        offer.status = "CANCELLED"
+        offer.responded_at = now
+        await db.commit()
+        raise AppError(
+            409,
+            "ORDER_NOT_DISPATCHABLE",
+            f"Order cannot be accepted in status '{order.status}'",
+        )
+
+    if rider.active_orders_count >= rider.capacity:
+        raise AppError(
+            409,
+            "RIDER_AT_CAPACITY",
+            f"Rider is already at full capacity ({rider.active_orders_count}/{rider.capacity})",
+            {"active_orders": rider.active_orders_count, "capacity": rider.capacity},
+        )
+
+    # Link batch group if this is a batched route assignment
+    batch_group_id: str | None = None
+    if offer.is_batched and rider.active_orders_count > 0:
+        existing_res = await db.execute(
+            select(Order)
+            .where(Order.rider_id == rider.id, Order.status.in_(["READY", "PICKED_UP"]))
+            .limit(1)
+        )
+        existing_order = existing_res.scalar_one_or_none()
+        if existing_order is not None:
+            batch_group_id = existing_order.batch_group_id or str(uuid.uuid4())
+            existing_order.batch_group_id = batch_group_id
+            order.batch_group_id = batch_group_id
+
+    # Atomic assignment
+    offer.status = "ACCEPTED"
+    offer.responded_at = now
+    order.rider_id = rider.id
+    order.assigned_at = now
+    order.updated_at = now
+    rider.active_orders_count += 1
+
+    db.add(
+        OrderEvent(
+            order_id=order.id,
+            event_type="OFFER_ACCEPTED",
+            actor_id=rider.id,
+            actor_role="rider",
+            payload={
+                "offer_id": offer.id,
+                "rider_id": rider.id,
+                "rider_active_orders": rider.active_orders_count,
+                "rider_capacity": rider.capacity,
+                "is_batched": offer.is_batched,
+                "batch_group_id": batch_group_id,
+            },
+        )
+    )
+    await db.commit()
+
+    # Publish realtime tracking update with updated ETA
+    rider_loc = await get_rider_live_location(redis, rider.id)
+    eta = compute_order_eta_minutes(order, rider_loc)
+    await publish_order_event(
+        redis,
+        order.id,
+        "rider_assigned",
+        {
+            "status": order.status,
+            "rider_id": rider.id,
+            "rider_location": rider_loc,
+            "eta_minutes": eta,
+            "is_batched": offer.is_batched,
+            "batch_group_id": batch_group_id,
+        },
+    )
+
+    return {
+        "offer_id": offer.id,
+        "order_id": order.id,
+        "rider_id": rider.id,
+        "status": "ACCEPTED",
+        "rider_active_orders": rider.active_orders_count,
+        "rider_capacity": rider.capacity,
+        "is_batched": offer.is_batched,
+        "batch_group_id": batch_group_id,
+    }
