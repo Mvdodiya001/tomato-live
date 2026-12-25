@@ -21,24 +21,13 @@ from app.services.geo import (
 from app.services.tracking import publish_order_event
 
 
-async def _find_batchable_order(
-    db: AsyncSession,
-    rider_id: str,
-    new_order: Order,
-) -> Order | None:
+def _is_order_batchable(existing_orders: list[Order], new_order: Order) -> bool:
     """
-    Bonus: Check if a rider already has an active READY/PICKED_UP order whose pickup
-    and dropoff are along the same route as `new_order`.
+    Bonus: Check if any of a rider's active READY/PICKED_UP orders has a pickup
+    and dropoff along the same route as `new_order`.
     """
     settings = get_settings()
-    res = await db.execute(
-        select(Order).where(
-            Order.rider_id == rider_id,
-            Order.status.in_(["READY", "PICKED_UP"]),
-        )
-    )
-    active_orders = res.scalars().all()
-    for existing in active_orders:
+    for existing in existing_orders:
         pickup_dist = haversine_km(
             existing.pickup_lat, existing.pickup_lng, new_order.pickup_lat, new_order.pickup_lng
         )
@@ -49,8 +38,8 @@ async def _find_batchable_order(
             pickup_dist <= settings.batching_max_pickup_distance_km
             and dropoff_dist <= settings.batching_max_dropoff_distance_km
         ):
-            return existing
-    return None
+            return True
+    return False
 
 
 async def dispatch_order_job(
@@ -156,6 +145,20 @@ async def dispatch_order_job(
             )
         return {"status": "no_capacity_available", "order_id": order_id, "retry_count": retry_count}
 
+    # Batch-load active orders for all busy candidate riders in a single query (eliminates N+1)
+    busy_rider_ids = [r.id for r in eligible_riders if r.active_orders_count > 0]
+    active_orders_by_rider: dict[str, list[Order]] = {}
+    if busy_rider_ids:
+        active_res = await db.execute(
+            select(Order).where(
+                Order.rider_id.in_(busy_rider_ids),
+                Order.status.in_(["READY", "PICKED_UP"]),
+            )
+        )
+        for active_order in active_res.scalars().all():
+            if active_order.rider_id is not None:
+                active_orders_by_rider.setdefault(active_order.rider_id, []).append(active_order)
+
     # Score candidates: nearest distance + route batching bonus + surge preference
     scored: list[tuple[float, Rider, float, bool]] = []
     for rider in eligible_riders:
@@ -164,8 +167,8 @@ async def dispatch_order_job(
         effective_score = dist_km
 
         if rider.active_orders_count > 0:
-            batch_match = await _find_batchable_order(db, rider.id, order)
-            if batch_match is not None:
+            rider_active = active_orders_by_rider.get(rider.id, [])
+            if _is_order_batchable(rider_active, order):
                 is_batched = True
                 # Reward route-compatible batching, even more during surge
                 effective_score -= 1.2 * surge_multiplier

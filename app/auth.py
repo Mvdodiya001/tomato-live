@@ -3,6 +3,8 @@ from datetime import UTC, datetime, timedelta
 
 import bcrypt
 import jwt
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import Depends, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
@@ -14,14 +16,27 @@ from app.errors import AppError
 from app.models import User
 
 bearer_scheme = HTTPBearer(auto_error=False)
+_argon2_hasher = PasswordHasher(time_cost=2, memory_cost=65536, parallelism=2)
 
 
 def hash_password(password: str) -> str:
-    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    """Hash passwords using Argon2id."""
+    return _argon2_hasher.hash(password)
 
 
 def verify_password(password: str, password_hash: str) -> bool:
-    return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+    """Verify Argon2id hashes, with backward-compatible fallback for legacy bcrypt hashes."""
+    if password_hash.startswith("$argon2"):
+        try:
+            return _argon2_hasher.verify(password_hash, password)
+        except (VerifyMismatchError, VerificationError, InvalidHashError):
+            return False
+    if password_hash.startswith(("$2a$", "$2b$", "$2y$")):
+        try:
+            return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+        except ValueError:
+            return False
+    return False
 
 
 def create_access_token(user_id: str, role: str, email: str) -> str:

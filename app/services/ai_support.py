@@ -1,4 +1,7 @@
+import asyncio
 import json
+import logging
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -11,6 +14,41 @@ from app.config import get_settings
 from app.errors import AppError
 from app.models import Order, OrderEvent, OrderOffer, Restaurant, Rider, User
 from app.services.geo import compute_order_eta_minutes, get_rider_live_location
+
+logger = logging.getLogger("tomato.ai_support")
+
+
+class LLMCircuitBreaker:
+    """Simple circuit breaker preventing cascading latency when the upstream LLM API degrades."""
+
+    def __init__(self) -> None:
+        self.failure_count: int = 0
+        self.opened_until: float = 0.0
+
+    def is_open(self) -> bool:
+        if self.opened_until > time.time():
+            return True
+        if self.opened_until != 0.0:
+            # Half-open reset
+            self.opened_until = 0.0
+            self.failure_count = 0
+        return False
+
+    def record_success(self) -> None:
+        self.failure_count = 0
+        self.opened_until = 0.0
+
+    def record_failure(self, threshold: int, recovery_seconds: int) -> None:
+        self.failure_count += 1
+        if self.failure_count >= threshold:
+            self.opened_until = time.time() + recovery_seconds
+            logger.warning(
+                "llm_circuit_breaker_opened",
+                extra={"extra_fields": {"failures": self.failure_count, "recovery_seconds": recovery_seconds}},
+            )
+
+
+llm_circuit_breaker = LLMCircuitBreaker()
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -403,7 +441,7 @@ async def answer_support_question(
     answer_text: str | None = None
     model_used = "grounded-tool-synthesizer"
 
-    if settings.effective_llm_api_key:
+    if settings.effective_llm_api_key and not llm_circuit_breaker.is_open():
         try:
             client = AsyncOpenAI(
                 api_key=settings.effective_llm_api_key,
@@ -418,14 +456,26 @@ async def answer_support_question(
                 },
             ]
 
+            async def _call_with_backoff(msgs: list[dict[str, Any]]):
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        return await client.chat.completions.create(
+                            model=settings.llm_model,
+                            messages=msgs,
+                            tools=TOOL_DEFINITIONS,
+                            tool_choice="auto",
+                            temperature=0.1,
+                        )
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt < 2:
+                            await asyncio.sleep(0.5 * (2**attempt))
+                assert last_exc is not None
+                raise last_exc
+
             for _ in range(4):
-                resp = await client.chat.completions.create(
-                    model=settings.llm_model,
-                    messages=messages,
-                    tools=TOOL_DEFINITIONS,
-                    tool_choice="auto",
-                    temperature=0.1,
-                )
+                resp = await _call_with_backoff(messages)
                 msg = resp.choices[0].message
                 if msg.tool_calls:
                     messages.append(msg.model_dump(exclude_none=True))
@@ -463,7 +513,12 @@ async def answer_support_question(
                         answer_text = msg.content.strip()
                         model_used = settings.llm_model
                     break
+            llm_circuit_breaker.record_success()
         except Exception:
+            llm_circuit_breaker.record_failure(
+                settings.circuit_breaker_failure_threshold,
+                settings.circuit_breaker_recovery_seconds,
+            )
             # Resilient fallback to deterministic tool-grounded response if LLM API fails
             answer_text = None
 

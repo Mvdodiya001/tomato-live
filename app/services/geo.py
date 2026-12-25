@@ -1,3 +1,4 @@
+import json
 import math
 import time
 from typing import Any
@@ -180,6 +181,14 @@ async def get_zone_surge_info(
 ) -> dict[str, Any]:
     now = time.time()
     zkey = _zone_key(lat, lng)
+    cache_key = f"surge:cache:{zkey}:{round(radius_km, 1)}"
+    cached = await redis.get(cache_key)
+    if cached:
+        try:
+            return json.loads(cached)
+        except json.JSONDecodeError:
+            pass
+
     await redis.zremrangebyscore(zkey, "-inf", now - 900)
     recent_orders = int(await redis.zcard(zkey))
     online_riders = await find_nearest_online_riders(redis, lat, lng, radius_km=radius_km, count=200)
@@ -199,7 +208,7 @@ async def get_zone_surge_info(
         multiplier = 1.0
         level = "normal"
 
-    return {
+    result = {
         "zone_key": zkey,
         "recent_orders_15m": recent_orders,
         "online_riders_nearby": supply,
@@ -207,6 +216,8 @@ async def get_zone_surge_info(
         "surge_multiplier": multiplier,
         "surge_level": level,
     }
+    await redis.set(cache_key, json.dumps(result), ex=5)
+    return result
 
 
 def compute_order_eta_minutes(order: Order, rider_loc: dict[str, Any] | None) -> float | None:

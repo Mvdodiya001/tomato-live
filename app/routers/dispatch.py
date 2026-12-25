@@ -1,8 +1,12 @@
+import asyncio
+
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
+from app.metrics import metrics_registry
 from app.redis_client import get_redis
 from app.services.geo import get_zone_surge_info
 
@@ -11,10 +15,46 @@ router = APIRouter(tags=["Health & Dispatch Ops"])
 
 @router.get("/api/health")
 async def health_check(db: AsyncSession = Depends(get_db)) -> dict:
-    await db.execute(text("SELECT 1"))
+    await asyncio.wait_for(db.execute(text("SELECT 1")), timeout=3.0)
     redis = await get_redis()
-    await redis.ping()
+    await asyncio.wait_for(redis.ping(), timeout=3.0)
     return {"status": "ok", "database": "connected", "redis": "connected"}
+
+
+@router.get("/api/health/live")
+async def liveness_probe() -> dict:
+    """Fast process liveness check for load balancers and container orchestrators."""
+    return {"status": "alive"}
+
+
+@router.get("/api/health/ready")
+async def readiness_probe(db: AsyncSession = Depends(get_db)):
+    """Readiness probe verifying PostgreSQL and Redis connectivity within strict timeouts."""
+    checks: dict[str, str] = {"database": "unknown", "redis": "unknown"}
+    try:
+        await asyncio.wait_for(db.execute(text("SELECT 1")), timeout=3.0)
+        checks["database"] = "ok"
+    except Exception:
+        checks["database"] = "unavailable"
+
+    try:
+        redis = await get_redis()
+        await asyncio.wait_for(redis.ping(), timeout=3.0)
+        checks["redis"] = "ok"
+    except Exception:
+        checks["redis"] = "unavailable"
+
+    ready = all(v == "ok" for v in checks.values())
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={"status": "ready" if ready else "degraded", "checks": checks},
+    )
+
+
+@router.get("/api/metrics")
+async def get_metrics() -> dict:
+    """Rolling-window p50/p95/p99 API latency, status distribution, and 5xx error rate."""
+    return metrics_registry.snapshot()
 
 
 @router.get("/api/dispatch/surge")

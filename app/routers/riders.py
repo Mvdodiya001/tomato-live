@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -90,6 +90,8 @@ async def update_rider_location(
 @router.get("/{rider_id}/offers", response_model=RiderOffersResponse)
 async def get_rider_offers(
     rider_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> RiderOffersResponse:
@@ -104,6 +106,8 @@ async def get_rider_offers(
             OrderOffer.expires_at > now,
         )
         .order_by(OrderOffer.created_at.desc())
+        .limit(limit)
+        .offset(offset)
     )
     offers = res.scalars().all()
 

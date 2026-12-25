@@ -34,10 +34,23 @@ class Settings(BaseSettings):
     batching_max_pickup_distance_km: float = 2.0
     batching_max_dropoff_distance_km: float = 4.0
 
-    # Rate Limiting (Bonus)
+    # Rate Limiting (Bonus & Security)
     rate_limit_enabled: bool = True
     rate_limit_requests_per_minute: int = 300
     location_ping_rate_limit_per_minute: int = 120
+    auth_rate_limit_per_minute: int = 20
+    ai_support_rate_limit_per_minute: int = 30
+
+    # Timeouts, Observability & Resilience
+    db_statement_timeout_ms: int = 10000
+    db_command_timeout_seconds: float = 10.0
+    redis_socket_timeout_seconds: float = 5.0
+    log_level: str = "INFO"
+    otel_enabled: bool = False
+    otel_service_name: str = "tomato-live"
+    otel_exporter_otlp_endpoint: str = ""
+    circuit_breaker_failure_threshold: int = 3
+    circuit_breaker_recovery_seconds: int = 60
 
     # AI Support (Meta Official Model API — OpenAI-compatible)
     llm_api_key: str = ""

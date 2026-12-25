@@ -1,12 +1,28 @@
 import time
 
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.config import get_settings
 from app.errors import error_payload
 from app.redis_client import get_redis
+
+
+class SafeGZipMiddleware:
+    """GZip middleware that bypasses SSE (/track) streams to preserve zero-buffering real-time delivery."""
+
+    def __init__(self, app: ASGIApp, minimum_size: int = 500) -> None:
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("path", "").endswith("/track"):
+            await self.app(scope, receive, send)
+            return
+        await self.gzip(scope, receive, send)
 
 
 class RedisRateLimitMiddleware(BaseHTTPMiddleware):
@@ -16,7 +32,7 @@ class RedisRateLimitMiddleware(BaseHTTPMiddleware):
     benchmarks and eval actor seeding are never blocked.
     """
 
-    EXEMPT_PREFIXES = ("/docs", "/redoc", "/openapi.json", "/api/health", "/api/eval")
+    EXEMPT_PREFIXES = ("/docs", "/redoc", "/openapi.json", "/api/health", "/api/metrics", "/api/eval")
 
     async def dispatch(self, request: Request, call_next) -> Response:
         settings = get_settings()
@@ -35,13 +51,18 @@ class RedisRateLimitMiddleware(BaseHTTPMiddleware):
             client_host = request.client.host if request.client else "unknown"
             identity = f"ip:{client_host}"
 
-        is_location_ping = path.endswith("/location")
-        limit = (
-            settings.location_ping_rate_limit_per_minute
-            if is_location_ping
-            else settings.rate_limit_requests_per_minute
-        )
-        bucket = "loc" if is_location_ping else "api"
+        if path.startswith("/api/auth/"):
+            limit = settings.auth_rate_limit_per_minute
+            bucket = "auth"
+        elif path.startswith("/api/support/"):
+            limit = settings.ai_support_rate_limit_per_minute
+            bucket = "ai"
+        elif path.endswith("/location"):
+            limit = settings.location_ping_rate_limit_per_minute
+            bucket = "loc"
+        else:
+            limit = settings.rate_limit_requests_per_minute
+            bucket = "api"
         window_seconds = 60
         now = time.time()
         window_start = now - window_seconds
