@@ -131,6 +131,9 @@ Or register manually via `POST /api/auth/register` with `role` in `["customer", 
 
 # Load Simulator: 200 orders + 100 moving riders (G2)
 .venv/bin/python scripts/simulator.py --base-url http://localhost:8000 --riders 100 --orders 200
+
+# k6 Load Test (75 concurrent VUs: 50 location pings, 15 order lifecycles, 10 surge/health)
+docker run --rm -i grafana/k6 run -e BASE_URL=https://tomato.161.118.188.165.sslip.io - < scripts/k6_load_test.js
 ```
 
 ## Operations, Backups, Migrations & CI/CD
