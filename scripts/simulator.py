@@ -23,7 +23,7 @@ import httpx
 def sign_webhook(body_dict: dict, secret: str) -> tuple[bytes, str]:
     ts = int(time.time())
     raw = json.dumps(body_dict, separators=(",", ":")).encode("utf-8")
-    sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode("utf-8") + raw, hashlib.sha256).hexdigest()
+    sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
     return raw, f"t={ts},v1={sig}"
 
 

@@ -5,7 +5,6 @@ import os
 import time
 from collections.abc import AsyncGenerator
 
-import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
@@ -24,7 +23,7 @@ from app.redis_client import close_redis, get_redis
 def sign_webhook(body_dict: dict, secret: str = "whsec_aiopen_r2_test", timestamp: int | None = None) -> tuple[bytes, str]:
     ts = timestamp if timestamp is not None else int(time.time())
     raw = json.dumps(body_dict, separators=(",", ":")).encode("utf-8")
-    sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode("utf-8") + raw, hashlib.sha256).hexdigest()
+    sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
     return raw, f"t={ts},v1={sig}"
 
 

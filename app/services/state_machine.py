@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -119,7 +119,7 @@ async def apply_status_transition(
     if is_noop:
         return order, False, previous
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     target = target_status.upper()
     order.status = target
     order.updated_at = now

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import select, update
@@ -50,7 +50,7 @@ async def update_rider_location(
     )
 
     # Lightweight DB status update (only mark online/last_seen without heavy row locking)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     await db.execute(
         update(Rider)
         .where(Rider.id == rider_id)
@@ -95,7 +95,7 @@ async def get_rider_offers(
 ) -> RiderOffersResponse:
     _authorize_rider_access(rider_id, user)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     res = await db.execute(
         select(OrderOffer)
         .where(

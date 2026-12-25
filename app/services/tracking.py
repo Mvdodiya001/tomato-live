@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from redis.asyncio import Redis
@@ -20,7 +20,7 @@ async def publish_order_event(
     payload = {
         "event": event_type,
         "order_id": order_id,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         **data,
     }
     await redis.publish(order_track_channel(order_id), json.dumps(payload))
@@ -45,7 +45,7 @@ async def subscribe_order_events(
                     pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0),
                     timeout=keepalive_seconds,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 yield None
                 continue
 

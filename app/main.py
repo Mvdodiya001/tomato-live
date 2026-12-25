@@ -8,7 +8,8 @@ from app.database import close_db, init_db
 from app.errors import register_exception_handlers
 from app.middleware import RedisRateLimitMiddleware
 from app.redis_client import close_redis, get_arq_pool, get_redis
-from app.routers import auth, dispatch, eval as eval_router, orders, payments, riders, support
+from app.routers import auth, dispatch, orders, payments, riders, support
+from app.routers import eval as eval_router
 
 
 @asynccontextmanager

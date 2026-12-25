@@ -2,7 +2,7 @@ import hashlib
 import hmac
 import json
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header, Request
 from sqlalchemy import select
@@ -65,7 +65,7 @@ async def payment_webhook(
             {"timestamp": ts, "server_time": now_ts},
         )
 
-    signed_payload = f"{ts}.".encode("utf-8") + raw_body
+    signed_payload = f"{ts}.".encode() + raw_body
     expected_sig = hmac.new(
         settings.payment_webhook_secret.encode("utf-8"),
         signed_payload,
@@ -112,7 +112,7 @@ async def payment_webhook(
         await db.rollback()
         raise AppError(404, "ORDER_NOT_FOUND", f"Order '{payload.data.order_id}' not found")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     previous_status = order.status
     status_changed = False
 

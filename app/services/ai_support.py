@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from openai import AsyncOpenAI
@@ -190,7 +190,7 @@ async def tool_classify_delay_reason(
             "evidence": {},
         }
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     offers_res = await db.execute(select(OrderOffer).where(OrderOffer.order_id == order_id))
     offers = offers_res.scalars().all()
     expired_offers = sum(1 for o in offers if o.status == "EXPIRED")

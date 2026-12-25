@@ -1,6 +1,6 @@
 import asyncio
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
@@ -10,7 +10,6 @@ from app.database import get_session_factory
 from app.models import Order, OrderOffer, Rider
 from app.redis_client import get_redis
 from app.services.dispatch import (
-    accept_offer_atomic,
     check_offer_timeout_job,
     dispatch_order_job,
 )
@@ -152,7 +151,7 @@ async def test_g1_accept_after_timeout_rejected_and_moves_to_next_rider(client: 
     first_rider_id = first_dispatch["rider_id"]
 
     # Force offer expiration in DB
-    past = datetime.now(timezone.utc) - timedelta(seconds=5)
+    past = datetime.now(UTC) - timedelta(seconds=5)
     async with get_session_factory()() as db:
         await db.execute(
             update(OrderOffer).where(OrderOffer.id == first_offer_id).values(expires_at=past)

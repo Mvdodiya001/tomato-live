@@ -1,6 +1,6 @@
 import random
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,7 +35,7 @@ async def create_eval_actors(
         raise AppError(403, "EVAL_HOOKS_DISABLED", "Eval hooks are disabled on this server")
 
     redis = await get_redis()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     batch_tag = uuid.uuid4().hex[:8]
 
     riders_out: list[EvalRiderActor] = []

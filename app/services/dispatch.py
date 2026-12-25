@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from arq.connections import ArqRedis
@@ -65,7 +65,7 @@ async def dispatch_order_job(
     Never runs inside the HTTP request.
     """
     settings = get_settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     order_res = await db.execute(select(Order).where(Order.id == order_id))
     order = order_res.scalar_one_or_none()
@@ -250,7 +250,7 @@ async def check_offer_timeout_job(
     Runs 30s after an offer is created. If still PENDING and expired, marks EXPIRED
     and triggers dispatch_order to offer the order to the next nearest rider.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     res = await db.execute(select(OrderOffer).where(OrderOffer.id == offer_id).with_for_update())
     offer = res.scalar_one_or_none()
     if offer is None:
@@ -292,7 +292,7 @@ async def accept_offer_atomic(
     1. Lock Rider row -> 2. Lock Order row -> 3. Lock OrderOffer row.
     Prevents double assignment AND guarantees active_orders_count <= capacity.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     # Initial unlocked lookup to obtain order_id and verify rider ownership
     peek_res = await db.execute(select(OrderOffer).where(OrderOffer.id == offer_id))

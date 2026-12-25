@@ -1,6 +1,6 @@
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, WebSocket, WebSocketDisconnect, status
@@ -272,7 +272,7 @@ async def track_order_sse(
         "rider_id": order.rider_id,
         "rider_location": rider_loc,
         "eta_minutes": eta,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
     }
 
     async def event_stream():
@@ -354,7 +354,7 @@ async def track_order_ws(
             "rider_id": order.rider_id,
             "rider_location": rider_loc,
             "eta_minutes": eta,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
         }
     )
 
