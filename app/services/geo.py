@@ -14,6 +14,9 @@ RIDERS_GEO_KEY = "riders:geo"
 RIDERS_LAST_SEEN_KEY = "riders:last_seen"
 RIDER_META_PREFIX = "rider:meta:"
 RIDER_ONLINE_PREFIX = "rider:online:"
+RIDER_ORDERS_PREFIX = "rider:orders:"
+RIDER_EXISTS_PREFIX = "rider:exists:"
+RIDER_DBSYNC_PREFIX = "rider:dbsync:"
 SURGE_ZONE_PREFIX = "surge:zone:"
 
 
@@ -220,8 +223,62 @@ async def get_zone_surge_info(
     return result
 
 
-def compute_order_eta_minutes(order: Order, rider_loc: dict[str, Any] | None) -> float | None:
-    if order.status in ("DELIVERED", "CANCELLED"):
+async def cache_rider_active_order(redis: Redis, rider_id: str, order: Order) -> None:
+    key = f"{RIDER_ORDERS_PREFIX}{rider_id}"
+    meta = {
+        "status": order.status,
+        "pickup_lat": order.pickup_lat,
+        "pickup_lng": order.pickup_lng,
+        "dropoff_lat": order.dropoff_lat,
+        "dropoff_lng": order.dropoff_lng,
+    }
+    async with redis.pipeline(transaction=False) as pipe:
+        pipe.hset(key, order.id, json.dumps(meta))
+        pipe.expire(key, 7200)
+        await pipe.execute()
+
+
+async def remove_rider_active_order(redis: Redis, rider_id: str, order_id: str) -> None:
+    await redis.hdel(f"{RIDER_ORDERS_PREFIX}{rider_id}", order_id)
+
+
+async def get_rider_active_orders_cached(redis: Redis, rider_id: str) -> dict[str, dict[str, Any]]:
+    raw_map = await redis.hgetall(f"{RIDER_ORDERS_PREFIX}{rider_id}")
+    result: dict[str, dict[str, Any]] = {}
+    for oid, val in raw_map.items():
+        try:
+            result[oid] = json.loads(val)
+        except (TypeError, json.JSONDecodeError):
+            continue
+    return result
+
+
+async def should_sync_rider_db(redis: Redis, rider_id: str, interval_seconds: int = 30) -> bool:
+    return bool(await redis.set(f"{RIDER_DBSYNC_PREFIX}{rider_id}", "1", nx=True, ex=interval_seconds))
+
+
+def build_tracking_fields(
+    eta_minutes: float | None,
+    rider_loc: dict[str, Any] | None,
+) -> dict[str, Any]:
+    return {
+        "eta_minutes": eta_minutes,
+        "eta_seconds": int(round(eta_minutes * 60)) if eta_minutes is not None else None,
+        "lat": rider_loc["lat"] if rider_loc else None,
+        "lng": rider_loc["lng"] if rider_loc else None,
+        "rider_location": rider_loc,
+    }
+
+
+def compute_eta_from_coords(
+    status: str,
+    pickup_lat: float,
+    pickup_lng: float,
+    dropoff_lat: float,
+    dropoff_lng: float,
+    rider_loc: dict[str, Any] | None,
+) -> float | None:
+    if status in ("DELIVERED", "CANCELLED"):
         return 0.0
 
     road_factor = 1.3
@@ -233,24 +290,31 @@ def compute_order_eta_minutes(order: Order, rider_loc: dict[str, Any] | None) ->
         rlat = float(rider_loc["lat"])
         rlng = float(rider_loc["lng"])
 
-        if order.status == "PICKED_UP":
-            dist_km = haversine_km(rlat, rlng, order.dropoff_lat, order.dropoff_lng) * road_factor
+        if status == "PICKED_UP":
+            dist_km = haversine_km(rlat, rlng, dropoff_lat, dropoff_lng) * road_factor
             eta = (dist_km / speed_kmh) * 60.0 + 1.0
             return round(max(1.0, eta), 1)
         else:
-            to_pickup_km = haversine_km(rlat, rlng, order.pickup_lat, order.pickup_lng) * road_factor
+            to_pickup_km = haversine_km(rlat, rlng, pickup_lat, pickup_lng) * road_factor
             to_dropoff_km = (
-                haversine_km(order.pickup_lat, order.pickup_lng, order.dropoff_lat, order.dropoff_lng)
-                * road_factor
+                haversine_km(pickup_lat, pickup_lng, dropoff_lat, dropoff_lng) * road_factor
             )
             eta = ((to_pickup_km + to_dropoff_km) / speed_kmh) * 60.0 + 3.0
             return round(max(2.0, eta), 1)
 
     # Fallback before rider assignment
-    trip_km = (
-        haversine_km(order.pickup_lat, order.pickup_lng, order.dropoff_lat, order.dropoff_lng)
-        * road_factor
-    )
+    trip_km = haversine_km(pickup_lat, pickup_lng, dropoff_lat, dropoff_lng) * road_factor
     base_minutes = (trip_km / default_speed_kmh) * 60.0
-    prep_buffer = 8.0 if order.status in ("PLACED", "ACCEPTED") else 4.0
+    prep_buffer = 8.0 if status in ("PLACED", "ACCEPTED") else 4.0
     return round(max(3.0, base_minutes + prep_buffer), 1)
+
+
+def compute_order_eta_minutes(order: Order, rider_loc: dict[str, Any] | None) -> float | None:
+    return compute_eta_from_coords(
+        status=order.status,
+        pickup_lat=order.pickup_lat,
+        pickup_lng=order.pickup_lng,
+        dropoff_lat=order.dropoff_lat,
+        dropoff_lng=order.dropoff_lng,
+        rider_loc=rider_loc,
+    )

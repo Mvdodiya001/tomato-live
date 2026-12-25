@@ -43,12 +43,16 @@ class RedisRateLimitMiddleware(BaseHTTPMiddleware):
         if any(path.startswith(prefix) for prefix in self.EXEMPT_PREFIXES):
             return await call_next(request)
 
-        # Identify caller by Bearer token fingerprint or client IP
+        # Identify caller by Bearer token fingerprint or real client IP (respecting proxy headers)
         auth_header = request.headers.get("authorization", "")
         if auth_header.startswith("Bearer ") and len(auth_header) > 20:
             identity = f"tok:{auth_header[-16:]}"
         else:
-            client_host = request.client.host if request.client else "unknown"
+            xff = request.headers.get("x-forwarded-for", "")
+            if xff:
+                client_host = xff.split(",")[0].strip()
+            else:
+                client_host = request.client.host if request.client else "unknown"
             identity = f"ip:{client_host}"
 
         if path.startswith("/api/auth/"):
@@ -57,6 +61,9 @@ class RedisRateLimitMiddleware(BaseHTTPMiddleware):
         elif path.startswith("/api/support/"):
             limit = settings.ai_support_rate_limit_per_minute
             bucket = "ai"
+        elif path.startswith("/api/payments/webhook"):
+            limit = settings.webhook_rate_limit_per_minute
+            bucket = "webhook"
         elif path.endswith("/location"):
             limit = settings.location_ping_rate_limit_per_minute
             bucket = "loc"

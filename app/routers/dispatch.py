@@ -5,9 +5,12 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth import require_roles
 from app.database import get_db
 from app.metrics import metrics_registry
+from app.models import User
 from app.redis_client import get_redis
+from app.services.ai_support import get_active_orders_delay_summary
 from app.services.geo import get_zone_surge_info
 
 router = APIRouter(tags=["Health & Dispatch Ops"])
@@ -65,3 +68,14 @@ async def get_surge_status(
 ) -> dict:
     redis = await get_redis()
     return await get_zone_surge_info(redis, lat=lat, lng=lng, radius_km=radius_km)
+
+
+@router.get("/api/ops/delays")
+async def list_ops_delays(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    _admin: User = Depends(require_roles("admin")),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    redis = await get_redis()
+    return await get_active_orders_delay_summary(db=db, redis=redis, limit=limit, offset=offset)

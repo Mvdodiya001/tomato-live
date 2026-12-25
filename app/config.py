@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     jwt_secret: str = "dev-secret-change-in-production-32bytes"
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
+    admin_email: str = "admin@tomato.demo"
+    admin_password: str = "AdminPass123!"
+    demo_password: str = "DemoPass123!"
 
     # Postgres & Redis
     database_url: str = "postgresql+asyncpg://tomato:tomato@localhost:5439/tomato_live"
@@ -36,8 +39,9 @@ class Settings(BaseSettings):
 
     # Rate Limiting (Bonus & Security)
     rate_limit_enabled: bool = True
-    rate_limit_requests_per_minute: int = 300
-    location_ping_rate_limit_per_minute: int = 120
+    rate_limit_requests_per_minute: int = 6000
+    location_ping_rate_limit_per_minute: int = 600
+    webhook_rate_limit_per_minute: int = 6000
     auth_rate_limit_per_minute: int = 20
     ai_support_rate_limit_per_minute: int = 30
 

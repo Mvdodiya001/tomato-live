@@ -90,13 +90,25 @@ async def test_g1_concurrent_accept_never_exceeds_rider_capacity(client: AsyncCl
         for _ in range(5)
     ]
 
-    redis = await get_redis()
+    # Insert 5 pending offers directly in DB for the single rider (capacity=2)
+    # to specifically race the accept endpoint's FOR UPDATE capacity lock.
+    # (dispatch_order_job itself now also prevents piling >capacity pending offers.)
+    expires_at = datetime.now(UTC) + timedelta(seconds=30)
     offer_ids: list[str] = []
-    for oid in order_ids:
-        async with get_session_factory()() as db:
-            res = await dispatch_order_job(db, redis, None, oid)
-            assert res["status"] == "offer_created"
-            offer_ids.append(res["offer_id"])
+    async with get_session_factory()() as db:
+        for oid in order_ids:
+            off = OrderOffer(
+                order_id=oid,
+                rider_id=rider["id"],
+                status="PENDING",
+                attempt_number=1,
+                distance_km=0.5,
+                expires_at=expires_at,
+            )
+            db.add(off)
+            await db.flush()
+            offer_ids.append(off.id)
+        await db.commit()
 
     # Fire all 5 accept requests concurrently
     responses = await asyncio.gather(

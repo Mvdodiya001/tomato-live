@@ -58,13 +58,14 @@ async def run_simulation(base_url: str, num_riders: int, num_orders: int, webhoo
         }
         assigned_map: dict[str, str] = {}  # order_id -> rider_id
         double_assignments = 0
+        rate_limit_429_count = 0
         accepted_count = 0
         delivered_count = 0
         batched_count = 0
 
         # 2. Background rider movement + offer polling loop
         async def rider_loop(rider: dict) -> None:
-            nonlocal double_assignments, accepted_count, delivered_count, batched_count
+            nonlocal double_assignments, rate_limit_429_count, accepted_count, delivered_count, batched_count
             rid = rider["id"]
             headers = {"Authorization": f"Bearer {rider['token']}"}
             active_orders: list[str] = []
@@ -75,19 +76,25 @@ async def run_simulation(base_url: str, num_riders: int, num_orders: int, webhoo
                 pos[0] += random.uniform(-0.0005, 0.0005)
                 pos[1] += random.uniform(-0.0005, 0.0005)
                 try:
-                    await client.post(
+                    ping_resp = await client.post(
                         f"/api/riders/{rid}/location",
                         headers=headers,
                         json={"lat": pos[0], "lng": pos[1], "speed_kmh": random.uniform(18.0, 32.0)},
                     )
+                    if ping_resp.status_code == 429:
+                        rate_limit_429_count += 1
                     # Check offers
                     offers_resp = await client.get(f"/api/riders/{rid}/offers", headers=headers)
+                    if offers_resp.status_code == 429:
+                        rate_limit_429_count += 1
                     if offers_resp.status_code == 200:
                         for offer in offers_resp.json().get("offers", []):
                             acc = await client.post(
                                 f"/api/riders/{rid}/offers/{offer['offer_id']}/accept",
                                 headers=headers,
                             )
+                            if acc.status_code == 429:
+                                rate_limit_429_count += 1
                             if acc.status_code == 200:
                                 data = acc.json()
                                 oid = data["order_id"]
@@ -101,8 +108,10 @@ async def run_simulation(base_url: str, num_riders: int, num_orders: int, webhoo
 
                     # Progress active orders: READY -> PICKED_UP -> DELIVERED
                     for oid in list(active_orders):
-                        await client.post(f"/api/orders/{oid}/status", headers=headers, json={"status": "PICKED_UP"})
-                        await client.post(f"/api/orders/{oid}/status", headers=headers, json={"status": "DELIVERED"})
+                        p_resp = await client.post(f"/api/orders/{oid}/status", headers=headers, json={"status": "PICKED_UP"})
+                        d_resp = await client.post(f"/api/orders/{oid}/status", headers=headers, json={"status": "DELIVERED"})
+                        if p_resp.status_code == 429 or d_resp.status_code == 429:
+                            rate_limit_429_count += 1
                         active_orders.remove(oid)
                         delivered_count += 1
                 except Exception:
@@ -161,11 +170,11 @@ async def run_simulation(base_url: str, num_riders: int, num_orders: int, webhoo
         print(f"[Simulator] Created, paid, and marked READY {len(created_order_ids)} orders. Waiting for dispatch...")
 
         # 4. Wait until all orders are accepted/delivered or timeout
-        deadline = time.perf_counter() + 60.0
+        deadline = time.perf_counter() + 120.0
         while delivered_count < num_orders and time.perf_counter() < deadline:
             await asyncio.sleep(1.0)
             print(
-                f"  progress: accepted={accepted_count}/{num_orders}, delivered={delivered_count}/{num_orders}, batched={batched_count}"
+                f"  progress: accepted={accepted_count}/{num_orders}, delivered={delivered_count}/{num_orders}, batched={batched_count}, 429s={rate_limit_429_count}"
             )
 
         stop_event.set()
@@ -178,9 +187,11 @@ async def run_simulation(base_url: str, num_riders: int, num_orders: int, webhoo
         print(f"Orders accepted:    {accepted_count}")
         print(f"Orders delivered:   {delivered_count}")
         print(f"Batched orders:     {batched_count}")
+        print(f"Rate limit 429s:    {rate_limit_429_count}")
         print(f"Double assignments: {double_assignments}")
         assert double_assignments == 0, "Double assignment detected!"
-        print("PASS: Zero double assignments!")
+        assert rate_limit_429_count == 0, f"Rate limiting hit during simulation: {rate_limit_429_count} x 429!"
+        print("PASS: Zero double assignments and zero 429s!")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
+import math
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 RoleType = Literal["customer", "restaurant", "rider", "admin"]
 OrderStatusType = Literal["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
@@ -22,6 +23,24 @@ class RegisterRequest(BaseModel):
     capacity: int = Field(default=2, ge=1, le=10)
     lat: float | None = Field(default=None, ge=-90.0, le=90.0)
     lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email_format(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if any(ch.isspace() for ch in cleaned) or "@" not in cleaned:
+            raise ValueError("Invalid email address")
+        local, domain = cleaned.split("@", 1)
+        if not local or not domain or "." not in domain or "@" in domain:
+            raise ValueError("Invalid email address")
+        return cleaned
+
+    @field_validator("lat", "lng")
+    @classmethod
+    def validate_finite_opt_coord(cls, v: float | None) -> float | None:
+        if v is not None and not math.isfinite(v):
+            raise ValueError("Coordinate must be a finite number")
+        return v
 
 
 class LoginRequest(BaseModel):
@@ -70,6 +89,13 @@ class OrderItemInput(BaseModel):
     quantity: int = Field(default=1, ge=1, le=100)
     price: float = Field(default=100.0, ge=0.0)
 
+    @field_validator("price")
+    @classmethod
+    def validate_finite_price(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("Price must be a finite number")
+        return v
+
 
 class CreateOrderRequest(BaseModel):
     restaurant_id: str = Field(..., min_length=1)
@@ -78,6 +104,13 @@ class CreateOrderRequest(BaseModel):
     delivery_location: Coordinates | None = None
     dropoff_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
     dropoff_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+
+    @field_validator("total", "dropoff_lat", "dropoff_lng")
+    @classmethod
+    def validate_finite_order_numbers(cls, v: float | None) -> float | None:
+        if v is not None and not math.isfinite(v):
+            raise ValueError("Value must be a finite number")
+        return v
 
     @model_validator(mode="after")
     def compute_total_if_missing(self) -> "CreateOrderRequest":
@@ -124,10 +157,21 @@ class OrderResponse(BaseModel):
 
 # --- Riders & Offers ---
 class RiderLocationPing(BaseModel):
-    lat: float = Field(..., ge=-90.0, le=90.0)
-    lng: float = Field(..., ge=-180.0, le=180.0)
+    model_config = ConfigDict(populate_by_name=True)
+
+    lat: float = Field(..., ge=-90.0, le=90.0, validation_alias=AliasChoices("lat", "latitude"))
+    lng: float = Field(..., ge=-180.0, le=180.0, validation_alias=AliasChoices("lng", "longitude"))
     speed_kmh: float | None = Field(default=None, ge=0.0, le=150.0)
     heading: float | None = Field(default=None, ge=0.0, le=360.0)
+
+
+class RiderStatusResponse(BaseModel):
+    id: str
+    capacity: int
+    active_orders: int
+    online: bool
+    location: dict[str, Any] | None = None
+    seconds_since_ping: float | None = None
 
 
 class RiderOfferItem(BaseModel):
@@ -155,6 +199,14 @@ class AcceptOfferResponse(BaseModel):
     batch_group_id: str | None = None
 
 
+class RejectOfferResponse(BaseModel):
+    offer_id: str
+    order_id: str
+    rider_id: str
+    status: str
+    requeued: bool = False
+
+
 # --- Payments Webhook ---
 class PaymentWebhookData(BaseModel):
     order_id: str
@@ -169,8 +221,15 @@ class PaymentWebhookPayload(BaseModel):
 
 # --- AI Support ---
 class SupportAskRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     order_id: str | None = None
-    question: str = Field(..., min_length=1, max_length=1000)
+    question: str = Field(
+        ...,
+        min_length=1,
+        max_length=1000,
+        validation_alias=AliasChoices("question", "message", "query", "prompt", "text"),
+    )
 
 
 class DelayClassification(BaseModel):

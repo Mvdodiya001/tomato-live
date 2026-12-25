@@ -44,13 +44,17 @@ flowchart LR
 - **`riders:last_seen`** (ZSET): Scored by Unix timestamp so the worker's 15-second cron sweep prunes stale riders from `riders:geo` and updates Postgres `is_online = false`.
 - **`order:track:<order_id>`** (Pub/Sub): Real-time fanout of `status_update`, `rider_assigned`, and `rider_location` + ETA events to SSE and WebSocket clients.
 - **`surge:zone:<grid_lat>:<grid_lng>`** (ZSET) + **`surge:cache:<zone>:<radius>`** (STRING, `EX 5`): 15-minute sliding window of order demand per ~2.2 km grid cell with a 5-second read cache to avoid repeated `GEOSEARCH` fanout during burst dispatch.
-- **`rl:<bucket>:<identity>`** (ZSET): Sliding-window rate-limiter counters with dedicated stricter limits for `auth` (`20/min`), `ai` (`30/min`), `loc` (`120/min`), and general `api` (`300/min`).
+- **`rider:orders:<id>`** (HASH): Cached active orders assigned to a rider (`order_id → {status, pickup, dropoff}`) so high-frequency location pings fan out live ETA updates with **zero Postgres `SELECT` per ping**.
+- **`rider:dbsync:<id>`** (STRING, `EX 30`): Write-throttle gate ensuring Postgres `riders.last_lat/last_lng` is updated at most once every 30 seconds per rider.
+- **`rider:exists:<id>`** (STRING, `EX 3600`): Cached existence flag preventing phantom rider writes into `riders:geo`.
+- **`rl:<bucket>:<identity>`** (ZSET): Sliding-window rate-limiter counters respecting `X-Forwarded-For` behind Caddy — strict `auth` (`20/min`) and `ai` (`30/min`), generous `loc` (`600/min`), `webhook` (`6000/min`), and `api` (`6000/min`).
 
 ---
 
 ## Production Optimizations & Resilience
 
-- **Security:** Passwords hashed with **Argon2id** (`argon2-cffi`) with backward-compatible verification for legacy bcrypt hashes; structured JSON logs automatically redact sensitive keys (`password`, `token`, `authorization`, `x-signature`, `api_key`, `secret`).
+- **Security:** Passwords hashed with **Argon2id** (`argon2-cffi`) with backward-compatible verification for legacy bcrypt hashes; public `role="admin"` self-registration blocked (`403`); per-user scoped `Idempotency-Key`; full cross-tenant visibility enforced across orders, tracking, riders, and AI support; 3-layer prompt-injection & status-hallucination guard; structured JSON logs automatically redact secrets (`password`, `token`, `authorization`, `x-signature`, `api_key`, `secret`).
+- **Capacity-Aware Dispatch & Zero Stranding:** Before creating an offer, `dispatch_order_job` counts live `PENDING` offers per candidate rider in one grouped SQL query (`active_orders_count + pending_offers < capacity`) so bursts never pile un-acceptable offers onto one rider. If every nearby rider times out, dispatch cycles back cleanly; if Redis/arq blips or no riders are online for >60s, a 10-second `redispatch_stuck_orders_cron` recovers unassigned `READY` orders. `RIDER_AT_CAPACITY` and explicit `POST /api/riders/{id}/offers/{offerId}/reject` both fail fast and re-dispatch immediately.
 - **Database & Query Efficiency:** Eliminated N+1 queries in dispatch route-batching by batch-loading active orders for all busy candidate riders in one `WHERE rider_id IN (...)` query; bounded `?limit=&offset=` pagination on `GET /api/riders/{id}/offers`; strict PostgreSQL `statement_timeout=10000ms`, `command_timeout=10s`, `pool_timeout=10s`, and Redis `socket_timeout=5s`.
 - **SSE-Safe Compression:** `SafeGZipMiddleware` compresses JSON/OpenAPI responses (`>=500B`) while bypassing `/track` SSE streams so live events flush with zero buffering.
 - **External API Resilience:** `POST /api/support/ask` wraps Meta Model API (`https://api.meta.ai/v1`) calls with 3-attempt exponential backoff and an `LLMCircuitBreaker` (opens after 3 consecutive failures for 60s), seamlessly falling back to deterministic tool-grounded synthesis.

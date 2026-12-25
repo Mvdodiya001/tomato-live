@@ -74,12 +74,15 @@ uv pip install -e ".[dev]"
 | `POST` | `/api/orders/{id}/status` | Transition order status (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` / `CANCELLED`) |
 | `GET` | `/api/orders/{id}/track` | **SSE** live tracking stream (`Authorization: Bearer <token>` or `?token=<jwt>`) |
 | `WS` | `/ws/orders/{id}/track` | **WebSocket** live tracking channel (`?token=<jwt>` or `Authorization` header) |
-| `POST` | `/api/riders/{id}/location` | High-frequency rider GPS ping (Redis GEO + 60s online TTL + live ETA broadcast) |
+| `POST` | `/api/riders/{id}/location` | High-frequency rider GPS ping (`lat`/`lng` or `latitude`/`longitude`, Redis-only hot path + 30s DB sync throttle) |
+| `GET` | `/api/riders/{id}` | Rider online/offline status, live location, `seconds_since_ping`, capacity, and active orders |
 | `GET` | `/api/riders/{id}/offers` | List active pending dispatch offers (`{"offers": [{"offer_id", "order_id", ...}]}`, supports `?limit=&offset=`) |
-| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | Concurrency-safe offer acceptance |
-| `POST` | `/api/payments/webhook` | HMAC-SHA256 signed payment webhook (`X-Signature: t=<ts>,v1=<hex>`) |
-| `POST` | `/api/support/ask` | Grounded AI support answering status/delay questions via real DB/Redis tools (with retries + circuit breaker) |
-| `POST` | `/api/eval/actors` | Automated test hook (enabled via `ENABLE_EVAL_HOOKS=true`) |
+| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | Concurrency-safe offer acceptance (fail-fast re-dispatch on capacity overflow) |
+| `POST` | `/api/riders/{id}/offers/{offerId}/reject` | Explicitly reject offer and immediately dispatch to next rider |
+| `POST` | `/api/payments/webhook` | HMAC-SHA256 signed payment webhook (multi-`v1`, case-insensitive hex, amount verification, replay & idempotency safe) |
+| `POST` | `/api/support/ask` | Grounded AI support (`question`/`message`/`query`/`prompt`/`text`) with prompt-injection & hallucination guards |
+| `GET` | `/api/ops/delays` | Admin-only paginated delay classification summary for active orders |
+| `POST` | `/api/eval/actors` | Automated test hook returning `200` (enabled via `ENABLE_EVAL_HOOKS=true`) |
 | `GET` | `/api/dispatch/surge` | Live zone demand/supply ratio and surge multiplier (5s Redis cache) |
 | `GET` | `/api/health/live` | Fast process liveness probe |
 | `GET` | `/api/health/ready` | Readiness probe verifying PostgreSQL and Redis within strict timeouts |
@@ -94,7 +97,18 @@ uv pip install -e ".[dev]"
 
 ## Test Logins & Seeding
 
-You can create ready-to-use test actors (with valid JWT tokens and online riders) in one call using the eval hook:
+Fixed demo accounts are idempotently seeded on startup (configured via `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and `DEMO_PASSWORD` in `.env`):
+
+| Role | Email | Default Password |
+| --- | --- | --- |
+| `admin` | `admin@tomato.demo` | `AdminPass123!` |
+| `customer` | `customer@tomato.demo` | `DemoPass123!` |
+| `restaurant` | `restaurant@tomato.demo` | `DemoPass123!` |
+| `rider` | `rider@tomato.demo` | `DemoPass123!` |
+
+Public registration (`POST /api/auth/register`) supports `customer`, `restaurant`, and `rider` (`role: "admin"` is forbidden).
+
+You can also create fresh actors (with valid JWT tokens and online riders) in one call using the eval hook:
 
 ```bash
 curl -X POST http://localhost:8000/api/eval/actors \

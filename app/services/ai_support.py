@@ -447,8 +447,15 @@ async def answer_support_question(
     if order is None:
         raise AppError(404, "ORDER_NOT_FOUND", f"Order '{target_order_id}' not found")
 
-    if user.role == "customer" and order.customer_id != user.id:
-        raise AppError(403, "FORBIDDEN_ORDER_ACCESS", "You can only ask support about your own orders")
+    # Enforce full cross-tenant visibility (customer, restaurant, assigned rider, or admin)
+    is_allowed = (
+        user.role == "admin"
+        or (user.role == "customer" and order.customer_id == user.id)
+        or (user.role == "restaurant" and order.restaurant_id == user.id)
+        or (user.role == "rider" and order.rider_id == user.id)
+    )
+    if not is_allowed:
+        raise AppError(403, "FORBIDDEN_ORDER_ACCESS", "You do not have permission to ask support about this order")
 
     # Always run grounded tools so structured fields can never be hallucinated
     details = await tool_get_order_details(db, target_order_id)
@@ -574,4 +581,30 @@ async def answer_support_question(
         "delay_classification": delay,
         "tools_used": tools_used,
         "model_used": model_used,
+    }
+
+
+async def get_active_orders_delay_summary(
+    db: AsyncSession,
+    redis: Redis,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    res = await db.execute(
+        select(Order.id)
+        .where(Order.status.in_(["PLACED", "ACCEPTED", "READY", "PICKED_UP"]))
+        .order_by(Order.created_at.asc())
+        .limit(limit)
+        .offset(offset)
+    )
+    order_ids = list(res.scalars().all())
+    delays: list[dict[str, Any]] = []
+    for oid in order_ids:
+        classification = await tool_classify_delay_reason(db, redis, oid)
+        delays.append({"order_id": oid, **classification})
+    return {
+        "delays": delays,
+        "count": len(delays),
+        "limit": limit,
+        "offset": offset,
     }

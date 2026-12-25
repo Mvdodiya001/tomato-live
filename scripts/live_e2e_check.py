@@ -47,7 +47,7 @@ async def run_checks(base_url: str, webhook_secret: str) -> None:
                 "rider_capacity": 2,
             },
         )
-        assert actors_resp.status_code == 201, f"Eval actors failed: {actors_resp.text}"
+        assert actors_resp.status_code in (200, 201), f"Eval actors failed: {actors_resp.text}"
         actors = actors_resp.json()
         cust = actors["customers"][0]
         rest = actors["restaurants"][0]

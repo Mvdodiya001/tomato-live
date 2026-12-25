@@ -7,16 +7,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import get_current_user
 from app.database import get_db
 from app.errors import AppError
-from app.models import Order, OrderOffer, Rider, User
-from app.redis_client import get_redis
+from app.models import OrderOffer, Rider, User
+from app.redis_client import get_arq_pool, get_redis
 from app.schemas import (
     AcceptOfferResponse,
+    RejectOfferResponse,
     RiderLocationPing,
     RiderOfferItem,
     RiderOffersResponse,
+    RiderStatusResponse,
 )
-from app.services.dispatch import accept_offer_atomic
-from app.services.geo import compute_order_eta_minutes, record_rider_location
+from app.services.dispatch import accept_offer_atomic, reject_offer_atomic
+from app.services.geo import (
+    RIDER_EXISTS_PREFIX,
+    build_tracking_fields,
+    compute_eta_from_coords,
+    get_rider_active_orders_cached,
+    get_rider_live_location,
+    is_rider_online,
+    record_rider_location,
+    should_sync_rider_db,
+)
 from app.services.tracking import publish_order_event
 
 router = APIRouter(prefix="/api/riders", tags=["Riders & Dispatch"])
@@ -30,6 +41,31 @@ def _authorize_rider_access(rider_id: str, user: User) -> None:
     raise AppError(403, "FORBIDDEN_RIDER_ACCESS", "You can only act on your own rider profile")
 
 
+@router.get("/{rider_id}", response_model=RiderStatusResponse)
+async def get_rider_status(
+    rider_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> RiderStatusResponse:
+    _authorize_rider_access(rider_id, user)
+    res = await db.execute(select(Rider).where(Rider.id == rider_id))
+    rider = res.scalar_one_or_none()
+    if rider is None:
+        raise AppError(404, "RIDER_NOT_FOUND", f"Rider '{rider_id}' not found")
+
+    redis = await get_redis()
+    online = await is_rider_online(redis, rider_id)
+    loc = await get_rider_live_location(redis, rider_id)
+    return RiderStatusResponse(
+        id=rider.id,
+        capacity=rider.capacity,
+        active_orders=rider.active_orders_count,
+        online=online,
+        location=loc,
+        seconds_since_ping=loc["seconds_since_ping"] if loc else None,
+    )
+
+
 @router.post("/{rider_id}/location")
 async def update_rider_location(
     rider_id: str,
@@ -38,8 +74,16 @@ async def update_rider_location(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     _authorize_rider_access(rider_id, user)
-
     redis = await get_redis()
+
+    # Verify rider exists in Postgres (cached in Redis to keep hot path fast) so admins cannot seed phantom riders
+    exists_key = f"{RIDER_EXISTS_PREFIX}{rider_id}"
+    if not await redis.exists(exists_key):
+        rider_exists = (await db.execute(select(Rider.id).where(Rider.id == rider_id))).scalar_one_or_none()
+        if rider_exists is None:
+            raise AppError(404, "RIDER_NOT_FOUND", f"Rider '{rider_id}' not found")
+        await redis.set(exists_key, "1", ex=3600)
+
     loc = await record_rider_location(
         redis=redis,
         rider_id=rider_id,
@@ -49,34 +93,37 @@ async def update_rider_location(
         heading=body.heading,
     )
 
-    # Lightweight DB status update (only mark online/last_seen without heavy row locking)
-    now = datetime.now(UTC)
-    await db.execute(
-        update(Rider)
-        .where(Rider.id == rider_id)
-        .values(is_online=True, last_lat=body.lat, last_lng=body.lng, last_seen_at=now)
-    )
-    await db.commit()
-
-    # Broadcast live location & updated ETA to any active orders assigned to this rider
-    active_orders_res = await db.execute(
-        select(Order).where(
-            Order.rider_id == rider_id,
-            Order.status.in_(["READY", "PICKED_UP"]),
+    # Throttle Postgres last_lat/last_lng sync to at most once every 30s per rider (Redis-only hot path)
+    db_synced = False
+    if await should_sync_rider_db(redis, rider_id, interval_seconds=30):
+        now = datetime.now(UTC)
+        await db.execute(
+            update(Rider)
+            .where(Rider.id == rider_id)
+            .values(is_online=True, last_lat=body.lat, last_lng=body.lng, last_seen_at=now)
         )
-    )
-    active_orders = active_orders_res.scalars().all()
-    for order in active_orders:
-        eta = compute_order_eta_minutes(order, loc)
+        await db.commit()
+        db_synced = True
+
+    # Broadcast live location & updated ETA to active orders from Redis cache (zero SELECT per ping)
+    active_orders = await get_rider_active_orders_cached(redis, rider_id)
+    for order_id, meta in active_orders.items():
+        eta = compute_eta_from_coords(
+            status=meta["status"],
+            pickup_lat=meta["pickup_lat"],
+            pickup_lng=meta["pickup_lng"],
+            dropoff_lat=meta["dropoff_lat"],
+            dropoff_lng=meta["dropoff_lng"],
+            rider_loc=loc,
+        )
         await publish_order_event(
             redis,
-            order.id,
+            order_id,
             "rider_location",
             {
-                "status": order.status,
+                "status": meta["status"],
                 "rider_id": rider_id,
-                "rider_location": loc,
-                "eta_minutes": eta,
+                **build_tracking_fields(eta, loc),
             },
         )
 
@@ -84,6 +131,7 @@ async def update_rider_location(
         "rider_id": rider_id,
         "location": loc,
         "broadcast_orders": len(active_orders),
+        "db_synced": db_synced,
     }
 
 
@@ -136,5 +184,38 @@ async def accept_rider_offer(
 ) -> AcceptOfferResponse:
     _authorize_rider_access(rider_id, user)
     redis = await get_redis()
-    result = await accept_offer_atomic(db=db, redis=redis, rider_id=rider_id, offer_id=offer_id)
+    arq_pool = None
+    try:
+        arq_pool = await get_arq_pool()
+    except Exception:
+        arq_pool = None
+    result = await accept_offer_atomic(
+        db=db,
+        redis=redis,
+        rider_id=rider_id,
+        offer_id=offer_id,
+        arq_pool=arq_pool,
+    )
     return AcceptOfferResponse(**result)
+
+
+@router.post("/{rider_id}/offers/{offer_id}/reject", response_model=RejectOfferResponse)
+async def reject_rider_offer(
+    rider_id: str,
+    offer_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> RejectOfferResponse:
+    _authorize_rider_access(rider_id, user)
+    arq_pool = None
+    try:
+        arq_pool = await get_arq_pool()
+    except Exception:
+        arq_pool = None
+    result = await reject_offer_atomic(
+        db=db,
+        arq_pool=arq_pool,
+        rider_id=rider_id,
+        offer_id=offer_id,
+    )
+    return RejectOfferResponse(**result)

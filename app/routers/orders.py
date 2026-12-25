@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -12,17 +13,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import decode_access_token, get_current_user, get_current_user_sse
 from app.database import get_db, get_session_factory
 from app.errors import AppError
-from app.models import IdempotencyKey, Order, OrderEvent, Restaurant, User
+from app.models import IdempotencyKey, Order, OrderEvent, OrderOffer, Restaurant, User
 from app.redis_client import get_arq_pool, get_redis
 from app.schemas import CreateOrderRequest, OrderResponse, UpdateOrderStatusRequest
 from app.services.geo import (
+    build_tracking_fields,
+    cache_rider_active_order,
     compute_order_eta_minutes,
     get_rider_live_location,
     record_demand_ping,
+    remove_rider_active_order,
 )
 from app.services.state_machine import apply_status_transition
 from app.services.tracking import publish_order_event, subscribe_order_events
 
+logger = logging.getLogger("tomato.orders")
 router = APIRouter(tags=["Orders & Live Tracking"])
 
 
@@ -54,15 +59,30 @@ def _serialize_order(order: Order, eta_minutes: float | None = None) -> dict[str
     ).model_dump(mode="json")
 
 
-def _check_order_visibility(order: Order, user: User) -> None:
+async def _check_order_visibility(order: Order, user: User, db: AsyncSession | None = None) -> None:
     if user.role == "admin":
         return
     if user.role == "customer" and order.customer_id == user.id:
         return
     if user.role == "restaurant" and order.restaurant_id == user.id:
         return
-    if user.role == "rider" and order.rider_id == user.id:
-        return
+    if user.role == "rider":
+        if order.rider_id == user.id:
+            return
+        if db is not None:
+            now = datetime.now(UTC)
+            offer_res = await db.execute(
+                select(OrderOffer.id)
+                .where(
+                    OrderOffer.order_id == order.id,
+                    OrderOffer.rider_id == user.id,
+                    OrderOffer.status == "PENDING",
+                    OrderOffer.expires_at > now,
+                )
+                .limit(1)
+            )
+            if offer_res.scalar_one_or_none() is not None:
+                return
     raise AppError(403, "FORBIDDEN_ORDER_ACCESS", "You do not have permission to view this order")
 
 
@@ -80,10 +100,23 @@ async def create_order(
     payload_dict = body.model_dump(mode="json")
     req_hash = _hash_request(payload_dict)
 
+    # Trim, validate length, and scope Idempotency-Key per user to prevent cross-tenant leaks
+    scoped_idem_key: str | None = None
+    if idempotency_key is not None:
+        cleaned_key = idempotency_key.strip()
+        if cleaned_key:
+            if len(cleaned_key) > 200:
+                raise AppError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "Idempotency-Key must be at most 200 characters",
+                )
+            scoped_idem_key = f"{user.id}:{cleaned_key}"
+
     # Check existing idempotency key first
-    if idempotency_key:
+    if scoped_idem_key:
         existing_res = await db.execute(
-            select(IdempotencyKey).where(IdempotencyKey.key == idempotency_key)
+            select(IdempotencyKey).where(IdempotencyKey.key == scoped_idem_key)
         )
         existing = existing_res.scalar_one_or_none()
         if existing is not None:
@@ -138,10 +171,10 @@ async def create_order(
 
     serialized = _serialize_order(order, eta_minutes=None)
 
-    if idempotency_key:
+    if scoped_idem_key:
         db.add(
             IdempotencyKey(
-                key=idempotency_key,
+                key=scoped_idem_key,
                 user_id=user.id,
                 request_hash=req_hash,
                 response_status=status.HTTP_201_CREATED,
@@ -154,10 +187,10 @@ async def create_order(
         await db.commit()
     except IntegrityError:
         await db.rollback()
-        if idempotency_key:
+        if scoped_idem_key:
             # Concurrent duplicate request won the race — return its saved response
             existing_res = await db.execute(
-                select(IdempotencyKey).where(IdempotencyKey.key == idempotency_key)
+                select(IdempotencyKey).where(IdempotencyKey.key == scoped_idem_key)
             )
             existing = existing_res.scalar_one_or_none()
             if existing is not None:
@@ -174,8 +207,11 @@ async def create_order(
                 )
         raise
 
-    redis = await get_redis()
-    await record_demand_ping(redis, order.pickup_lat, order.pickup_lng, order.id)
+    try:
+        redis = await get_redis()
+        await record_demand_ping(redis, order.pickup_lat, order.pickup_lng, order.id)
+    except Exception:
+        logger.exception("Failed to record demand ping for order %s", order.id)
     return JSONResponse(status_code=status.HTTP_201_CREATED, content=serialized)
 
 
@@ -190,10 +226,14 @@ async def get_order(
     if order is None:
         raise AppError(404, "ORDER_NOT_FOUND", f"Order '{order_id}' not found")
 
-    _check_order_visibility(order, user)
+    await _check_order_visibility(order, user, db)
 
-    redis = await get_redis()
-    rider_loc = await get_rider_live_location(redis, order.rider_id) if order.rider_id else None
+    rider_loc = None
+    try:
+        redis = await get_redis()
+        rider_loc = await get_rider_live_location(redis, order.rider_id) if order.rider_id else None
+    except Exception:
+        logger.exception("Failed to fetch live rider location for order %s", order.id)
     eta = compute_order_eta_minutes(order, rider_loc)
     return _serialize_order(order, eta_minutes=eta)
 
@@ -220,27 +260,42 @@ async def update_order_status(
     await db.commit()
     await db.refresh(order)
 
-    redis = await get_redis()
-    rider_loc = await get_rider_live_location(redis, order.rider_id) if order.rider_id else None
-    eta = compute_order_eta_minutes(order, rider_loc)
+    rider_loc = None
+    eta = compute_order_eta_minutes(order, None)
+    try:
+        redis = await get_redis()
+        if changed and order.rider_id:
+            if order.status in ("DELIVERED", "CANCELLED"):
+                await remove_rider_active_order(redis, order.rider_id, order.id)
+            elif order.status in ("READY", "PICKED_UP"):
+                await cache_rider_active_order(redis, order.rider_id, order)
 
-    if changed:
-        await publish_order_event(
-            redis,
-            order.id,
-            "status_update",
-            {
-                "status": order.status,
-                "previous_status": previous,
-                "rider_id": order.rider_id,
-                "rider_location": rider_loc,
-                "eta_minutes": eta,
-            },
-        )
-        # M4: Enqueue async dispatch job when order becomes READY (never dispatch inside HTTP)
-        if order.status == "READY" and order.rider_id is None:
+        rider_loc = await get_rider_live_location(redis, order.rider_id) if order.rider_id else None
+        eta = compute_order_eta_minutes(order, rider_loc)
+
+        if changed:
+            await publish_order_event(
+                redis,
+                order.id,
+                "status_update",
+                {
+                    "status": order.status,
+                    "previous_status": previous,
+                    "rider_id": order.rider_id,
+                    **build_tracking_fields(eta, rider_loc),
+                },
+            )
+    except Exception:
+        logger.exception("Post-commit Redis notification failed for order %s", order.id)
+
+    # M4: Enqueue async dispatch job when order becomes READY (never dispatch inside HTTP)
+    if changed and order.status == "READY" and order.rider_id is None:
+        try:
             arq_pool = await get_arq_pool()
             await arq_pool.enqueue_job("dispatch_order", order.id)
+        except Exception:
+            # 10s stuck-order cron will recover dispatch once Redis/arq is reachable
+            logger.exception("Failed to enqueue dispatch_order for order %s", order.id)
 
     return _serialize_order(order, eta_minutes=eta)
 
@@ -258,7 +313,7 @@ async def track_order_sse(
     if order is None:
         raise AppError(404, "ORDER_NOT_FOUND", f"Order '{order_id}' not found")
 
-    _check_order_visibility(order, user)
+    await _check_order_visibility(order, user, db)
 
     redis = await get_redis()
     rider_loc = await get_rider_live_location(redis, order.rider_id) if order.rider_id else None
@@ -270,8 +325,7 @@ async def track_order_sse(
         "status": order.status,
         "payment_status": order.payment_status,
         "rider_id": order.rider_id,
-        "rider_location": rider_loc,
-        "eta_minutes": eta,
+        **build_tracking_fields(eta, rider_loc),
         "timestamp": datetime.now(UTC).isoformat(),
     }
 
@@ -336,7 +390,7 @@ async def track_order_ws(
             await websocket.close(code=4404)
             return
         try:
-            _check_order_visibility(order, user)
+            await _check_order_visibility(order, user, db)
         except AppError:
             await websocket.close(code=4403)
             return
@@ -352,8 +406,7 @@ async def track_order_ws(
             "status": order.status,
             "payment_status": order.payment_status,
             "rider_id": order.rider_id,
-            "rider_location": rider_loc,
-            "eta_minutes": eta,
+            **build_tracking_fields(eta, rider_loc),
             "timestamp": datetime.now(UTC).isoformat(),
         }
     )

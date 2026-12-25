@@ -17,7 +17,7 @@ from app.schemas import (
     EvalRiderActor,
     EvalSimpleActor,
 )
-from app.services.geo import record_rider_location
+from app.services.geo import RIDER_EXISTS_PREFIX, record_rider_location
 
 router = APIRouter(prefix="/api/eval", tags=["Eval Test Hooks"])
 
@@ -25,7 +25,7 @@ router = APIRouter(prefix="/api/eval", tags=["Eval Test Hooks"])
 EVAL_PASSWORD_HASH = "$2b$12$evalactorplaceholderhashnotforlogin0000000000000000000000"
 
 
-@router.post("/actors", response_model=EvalActorsResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/actors", response_model=EvalActorsResponse, status_code=status.HTTP_200_OK)
 async def create_eval_actors(
     body: EvalActorsRequest,
     db: AsyncSession = Depends(get_db),
@@ -96,6 +96,7 @@ async def create_eval_actors(
     # Seed rider locations in Redis GEO so they are immediately online & dispatchable
     for uid, lat, lng in rider_coords:
         await record_rider_location(redis, uid, lat, lng, speed_kmh=22.0)
+        await redis.set(f"{RIDER_EXISTS_PREFIX}{uid}", "1", ex=3600)
 
     return EvalActorsResponse(
         riders=riders_out,

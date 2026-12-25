@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import create_access_token, get_current_user, hash_password, verify_password
@@ -13,46 +14,60 @@ router = APIRouter(prefix="/api/auth", tags=["Auth"])
 
 @router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)) -> AuthResponse:
-    existing = await db.execute(select(User).where(User.email == body.email.lower()))
+    if body.role == "admin":
+        raise AppError(
+            403,
+            "ADMIN_REGISTRATION_FORBIDDEN",
+            "Admin accounts cannot be self-registered via the public API",
+        )
+
+    email = body.email.strip().lower()
+    existing = await db.execute(select(User).where(User.email == email))
     if existing.scalar_one_or_none() is not None:
         raise AppError(409, "EMAIL_ALREADY_EXISTS", "A user with this email already exists")
 
     user = User(
-        email=body.email.lower(),
+        email=email,
         password_hash=hash_password(body.password),
         role=body.role,
-        name=body.name,
+        name=body.name.strip(),
     )
     db.add(user)
-    await db.flush()
+    try:
+        await db.flush()
 
-    if body.role == "restaurant":
-        db.add(
-            Restaurant(
-                id=user.id,
-                name=body.name,
-                lat=body.lat if body.lat is not None else 12.9716,
-                lng=body.lng if body.lng is not None else 77.5946,
+        if body.role == "restaurant":
+            db.add(
+                Restaurant(
+                    id=user.id,
+                    name=body.name.strip(),
+                    lat=body.lat if body.lat is not None else 12.9716,
+                    lng=body.lng if body.lng is not None else 77.5946,
+                )
             )
-        )
-    elif body.role == "rider":
-        db.add(
-            Rider(
-                id=user.id,
-                capacity=body.capacity,
-                active_orders_count=0,
-                is_online=False,
+        elif body.role == "rider":
+            db.add(
+                Rider(
+                    id=user.id,
+                    capacity=body.capacity,
+                    active_orders_count=0,
+                    is_online=False,
+                )
             )
-        )
 
-    await db.commit()
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise AppError(409, "EMAIL_ALREADY_EXISTS", "A user with this email already exists") from exc
+
     token = create_access_token(user.id, user.role, user.email)
     return AuthResponse(id=user.id, email=user.email, role=user.role, name=user.name, token=token)
 
 
 @router.post("/login", response_model=AuthResponse)
 async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> AuthResponse:
-    result = await db.execute(select(User).where(User.email == body.email.lower()))
+    email = body.email.strip().lower()
+    result = await db.execute(select(User).where(User.email == email))
     user = result.scalar_one_or_none()
     if user is None or not verify_password(body.password, user.password_hash):
         raise AppError(401, "INVALID_CREDENTIALS", "Invalid email or password")

@@ -1,10 +1,11 @@
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from arq.connections import ArqRedis
 from redis.asyncio import Redis
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +13,8 @@ from app.config import get_settings
 from app.errors import AppError
 from app.models import Order, OrderEvent, OrderOffer, Rider
 from app.services.geo import (
+    build_tracking_fields,
+    cache_rider_active_order,
     compute_order_eta_minutes,
     find_nearest_online_riders,
     get_rider_live_location,
@@ -19,6 +22,8 @@ from app.services.geo import (
     haversine_km,
 )
 from app.services.tracking import publish_order_event
+
+logger = logging.getLogger("tomato.dispatch")
 
 
 def _is_order_batchable(existing_orders: list[Order], new_order: Order) -> bool:
@@ -89,9 +94,14 @@ async def dispatch_order_job(
         return {"status": "offer_already_pending", "offer_id": active_offer.id, "order_id": order_id}
 
     # Gather riders already offered this order (expired/rejected) so we move to the next rider
-    prev_res = await db.execute(select(OrderOffer).where(OrderOffer.order_id == order_id))
+    prev_res = await db.execute(
+        select(OrderOffer)
+        .where(OrderOffer.order_id == order_id)
+        .order_by(OrderOffer.created_at.asc())
+    )
     prev_offers = prev_res.scalars().all()
     tried_rider_ids = {o.rider_id for o in prev_offers}
+    last_rider_id = prev_offers[-1].rider_id if prev_offers else None
     attempt_number = len(prev_offers) + 1
 
     # Bonus: Surge-aware zone multiplier & dynamic radius expansion
@@ -105,17 +115,26 @@ async def dispatch_order_job(
     ]
 
     candidate_pairs: list[tuple[str, float]] = []
+    fallback_nearby: list[tuple[str, float]] = []
     for radius_km in radii:
         nearby = await find_nearest_online_riders(
             redis, order.pickup_lat, order.pickup_lng, radius_km=radius_km, count=100
         )
+        if nearby and not fallback_nearby:
+            fallback_nearby = nearby
         filtered = [(rid, dist) for rid, dist in nearby if rid not in tried_rider_ids]
         if filtered:
             candidate_pairs = filtered
             break
 
+    # If every nearby rider has already been tried and timed out, cycle back
+    # (excluding only the most recent rider when multiple riders are available)
+    if not candidate_pairs and fallback_nearby:
+        reoffer_others = [(rid, dist) for rid, dist in fallback_nearby if rid != last_rider_id]
+        candidate_pairs = reoffer_others if reoffer_others else fallback_nearby
+
     if not candidate_pairs:
-        # Retry in 5s up to 12 times if no online riders are nearby yet
+        # Retry in 5s up to 12 times; 10s stuck-order cron keeps recovering beyond that
         if arq_pool is not None and retry_count < 12:
             await arq_pool.enqueue_job(
                 "dispatch_order",
@@ -128,13 +147,31 @@ async def dispatch_order_job(
     candidate_ids = [rid for rid, _ in candidate_pairs]
     dist_map = {rid: dist for rid, dist in candidate_pairs}
 
+    # Count live PENDING offers per candidate rider in one grouped query to prevent offer pileups
+    pending_rows = (
+        await db.execute(
+            select(OrderOffer.rider_id, func.count(OrderOffer.id))
+            .where(
+                OrderOffer.rider_id.in_(candidate_ids),
+                OrderOffer.status == "PENDING",
+                OrderOffer.expires_at > now,
+            )
+            .group_by(OrderOffer.rider_id)
+        )
+    ).all()
+    pending_counts = {rid: int(cnt) for rid, cnt in pending_rows}
+
     riders_res = await db.execute(
         select(Rider).where(
             Rider.id.in_(candidate_ids),
             Rider.active_orders_count < Rider.capacity,
         )
     )
-    eligible_riders = riders_res.scalars().all()
+    eligible_riders = [
+        r
+        for r in riders_res.scalars().all()
+        if (r.active_orders_count + pending_counts.get(r.id, 0)) < r.capacity
+    ]
     if not eligible_riders:
         if arq_pool is not None and retry_count < 12:
             await arq_pool.enqueue_job(
@@ -284,11 +321,48 @@ async def check_offer_timeout_job(
     return {"status": "expired_and_requeued", "offer_id": offer_id, "order_id": offer.order_id}
 
 
+async def redispatch_stuck_orders_job(
+    db: AsyncSession,
+    redis: Redis,
+    arq_pool: ArqRedis | None,
+    limit: int = 50,
+) -> int:
+    """
+    Recover any READY unassigned order that has no live (non-expired) PENDING offer.
+    Prevents permanent stranding after worker restarts or >60s rider droughts.
+    """
+    now = datetime.now(UTC)
+    live_pending_subq = select(OrderOffer.order_id).where(
+        OrderOffer.status == "PENDING",
+        OrderOffer.expires_at > now,
+    )
+    stuck_res = await db.execute(
+        select(Order.id)
+        .where(
+            Order.status == "READY",
+            Order.rider_id.is_(None),
+            ~Order.id.in_(live_pending_subq),
+        )
+        .order_by(Order.ready_at.asc().nullsfirst())
+        .limit(limit)
+    )
+    stuck_order_ids = list(stuck_res.scalars().all())
+    count = 0
+    for oid in stuck_order_ids:
+        if arq_pool is not None:
+            await arq_pool.enqueue_job("dispatch_order", oid, 0)
+        else:
+            await dispatch_order_job(db=db, redis=redis, arq_pool=None, order_id=oid, retry_count=0)
+        count += 1
+    return count
+
+
 async def accept_offer_atomic(
     db: AsyncSession,
     redis: Redis,
     rider_id: str,
     offer_id: str,
+    arq_pool: ArqRedis | None = None,
 ) -> dict[str, Any]:
     """
     Concurrency-safe offer acceptance using deterministic row-level locks (FOR UPDATE):
@@ -361,6 +435,28 @@ async def accept_offer_atomic(
         )
 
     if rider.active_orders_count >= rider.capacity:
+        # Fail fast: reject this offer and immediately re-dispatch instead of waiting 30s
+        offer.status = "REJECTED"
+        offer.responded_at = now
+        db.add(
+            OrderEvent(
+                order_id=order.id,
+                event_type="OFFER_REJECTED_CAPACITY",
+                actor_id=rider.id,
+                actor_role="rider",
+                payload={
+                    "offer_id": offer.id,
+                    "active_orders": rider.active_orders_count,
+                    "capacity": rider.capacity,
+                },
+            )
+        )
+        await db.commit()
+        if arq_pool is not None:
+            try:
+                await arq_pool.enqueue_job("dispatch_order", order.id, 0)
+            except Exception:
+                logger.exception("Failed to re-enqueue dispatch after capacity rejection for order %s", order.id)
         raise AppError(
             409,
             "RIDER_AT_CAPACITY",
@@ -408,22 +504,30 @@ async def accept_offer_atomic(
     )
     await db.commit()
 
+    # Keep Redis active-order cache in sync for Redis-only location hot path
+    try:
+        await cache_rider_active_order(redis, rider.id, order)
+    except Exception:
+        logger.exception("Failed to cache active order %s for rider %s", order.id, rider.id)
+
     # Publish realtime tracking update with updated ETA
-    rider_loc = await get_rider_live_location(redis, rider.id)
-    eta = compute_order_eta_minutes(order, rider_loc)
-    await publish_order_event(
-        redis,
-        order.id,
-        "rider_assigned",
-        {
-            "status": order.status,
-            "rider_id": rider.id,
-            "rider_location": rider_loc,
-            "eta_minutes": eta,
-            "is_batched": offer.is_batched,
-            "batch_group_id": batch_group_id,
-        },
-    )
+    try:
+        rider_loc = await get_rider_live_location(redis, rider.id)
+        eta = compute_order_eta_minutes(order, rider_loc)
+        await publish_order_event(
+            redis,
+            order.id,
+            "rider_assigned",
+            {
+                "status": order.status,
+                "rider_id": rider.id,
+                **build_tracking_fields(eta, rider_loc),
+                "is_batched": offer.is_batched,
+                "batch_group_id": batch_group_id,
+            },
+        )
+    except Exception:
+        logger.exception("Failed to publish rider_assigned event for order %s", order.id)
 
     return {
         "offer_id": offer.id,
@@ -434,4 +538,54 @@ async def accept_offer_atomic(
         "rider_capacity": rider.capacity,
         "is_batched": offer.is_batched,
         "batch_group_id": batch_group_id,
+    }
+
+
+async def reject_offer_atomic(
+    db: AsyncSession,
+    arq_pool: ArqRedis | None,
+    rider_id: str,
+    offer_id: str,
+) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    res = await db.execute(select(OrderOffer).where(OrderOffer.id == offer_id).with_for_update())
+    offer = res.scalar_one_or_none()
+    if offer is None:
+        raise AppError(404, "OFFER_NOT_FOUND", f"Offer '{offer_id}' not found")
+    if offer.rider_id != rider_id:
+        raise AppError(403, "FORBIDDEN_OFFER", "This offer does not belong to the specified rider")
+    if offer.status != "PENDING":
+        raise AppError(
+            409,
+            f"OFFER_{offer.status}",
+            f"Offer is no longer pending (current status: {offer.status})",
+        )
+
+    offer.status = "REJECTED"
+    offer.responded_at = now
+    db.add(
+        OrderEvent(
+            order_id=offer.order_id,
+            event_type="OFFER_REJECTED",
+            actor_id=rider_id,
+            actor_role="rider",
+            payload={"offer_id": offer.id, "attempt": offer.attempt_number},
+        )
+    )
+    await db.commit()
+
+    requeued = False
+    if arq_pool is not None:
+        try:
+            await arq_pool.enqueue_job("dispatch_order", offer.order_id, 0)
+            requeued = True
+        except Exception:
+            logger.exception("Failed to re-enqueue dispatch after reject for order %s", offer.order_id)
+
+    return {
+        "offer_id": offer.id,
+        "order_id": offer.order_id,
+        "rider_id": rider_id,
+        "status": "REJECTED",
+        "requeued": requeued,
     }
