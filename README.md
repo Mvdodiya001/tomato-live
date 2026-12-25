@@ -21,9 +21,10 @@ Real-time food delivery dispatch, live rider tracking (SSE + WebSocket), HMAC-ve
 | **M7** | Grounded AI Support (`POST /api/support/ask`) + Ops Delay Classification | Done | `app/services/ai_support.py`, `app/routers/support.py` |
 | **G1** | Integration Tests for Dispatch Races & Concurrency | Done | `tests/test_dispatch_races.py`, `tests/test_core_flows.py` |
 | **G2** | Load Simulator (200 orders + 100 moving riders) | Done | `scripts/simulator.py` |
-| **Bonus 1** | Route Batching (2 compatible orders on one route to one rider) | Done | `app/services/dispatch.py` (`_find_batchable_order`) |
-| **Bonus 2** | Surge-Aware Assignment (`GET /api/dispatch/surge`) | Done | `app/services/geo.py`, `app/services/dispatch.py` |
-| **Bonus 3** | Redis Sliding-Window Rate Limiting | Done | `app/middleware.py` |
+| **Bonus 1** | Route Batching (2 compatible orders on one route to one rider, N+1-free) | Done | `app/services/dispatch.py` (`_is_order_batchable`) |
+| **Bonus 2** | Surge-Aware Assignment (`GET /api/dispatch/surge`, 5s Redis cache) | Done | `app/services/geo.py`, `app/services/dispatch.py` |
+| **Bonus 3** | Redis Sliding-Window Rate Limiting (per-bucket: auth, AI, location, API) | Done | `app/middleware.py` |
+| **Prod** | Argon2id Auth, Structured JSON Logs, p95 Metrics, OTel, Circuit Breaker, Alembic, Backups & CI/CD | Done | `app/auth.py`, `app/logging_config.py`, `app/metrics.py`, `docs/OPERATIONS.md`, `.github/workflows/ci.yml` |
 
 ---
 
@@ -74,12 +75,15 @@ uv pip install -e ".[dev]"
 | `GET` | `/api/orders/{id}/track` | **SSE** live tracking stream (`Authorization: Bearer <token>` or `?token=<jwt>`) |
 | `WS` | `/ws/orders/{id}/track` | **WebSocket** live tracking channel (`?token=<jwt>` or `Authorization` header) |
 | `POST` | `/api/riders/{id}/location` | High-frequency rider GPS ping (Redis GEO + 60s online TTL + live ETA broadcast) |
-| `GET` | `/api/riders/{id}/offers` | List active pending dispatch offers (`{"offers": [{"offer_id", "order_id", ...}]}`) |
+| `GET` | `/api/riders/{id}/offers` | List active pending dispatch offers (`{"offers": [{"offer_id", "order_id", ...}]}`, supports `?limit=&offset=`) |
 | `POST` | `/api/riders/{id}/offers/{offerId}/accept` | Concurrency-safe offer acceptance |
 | `POST` | `/api/payments/webhook` | HMAC-SHA256 signed payment webhook (`X-Signature: t=<ts>,v1=<hex>`) |
-| `POST` | `/api/support/ask` | Grounded AI support answering status/delay questions via real DB/Redis tools |
+| `POST` | `/api/support/ask` | Grounded AI support answering status/delay questions via real DB/Redis tools (with retries + circuit breaker) |
 | `POST` | `/api/eval/actors` | Automated test hook (enabled via `ENABLE_EVAL_HOOKS=true`) |
-| `GET` | `/api/dispatch/surge` | Live zone demand/supply ratio and surge multiplier |
+| `GET` | `/api/dispatch/surge` | Live zone demand/supply ratio and surge multiplier (5s Redis cache) |
+| `GET` | `/api/health/live` | Fast process liveness probe |
+| `GET` | `/api/health/ready` | Readiness probe verifying PostgreSQL and Redis within strict timeouts |
+| `GET` | `/api/metrics` | Rolling-window `p50`/`p95`/`p99` API latency per route & 5xx error rate |
 
 ### Realtime Tracking Channels (M5)
 
@@ -102,15 +106,23 @@ Or register manually via `POST /api/auth/register` with `role` in `["customer", 
 
 ---
 
-## Running Tests & Simulator
+## Running Tests, Live E2E Checks & Simulator
 
 ```bash
-# Integration + Concurrency Race Tests (G1)
+# Integration, Concurrency Race & Production Readiness Tests (14 tests)
 .venv/bin/pytest -v
+
+# Real-World Live Production Verification (10-point E2E check)
+.venv/bin/python scripts/live_e2e_check.py --base-url https://tomato.161.118.188.165.sslip.io
 
 # Load Simulator: 200 orders + 100 moving riders (G2)
 .venv/bin/python scripts/simulator.py --base-url http://localhost:8000 --riders 100 --orders 200
 ```
+
+## Operations, Backups, Migrations & CI/CD
+
+- **CI/CD Pipeline:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs Ruff lint, full `pytest` against PostgreSQL 16 + Redis 7 services, Docker image build verification, and optional SSH deployment on every push to `main`.
+- **Operations Runbook:** See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for daily automated PostgreSQL backups (`scripts/backup_db.sh`), Alembic migrations (`alembic upgrade head`), and safe zero-downtime deploy/rollback (`scripts/deploy_and_rollback.sh`).
 
 ---
 
