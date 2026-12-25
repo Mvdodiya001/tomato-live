@@ -4,21 +4,22 @@
 
 ```mermaid
 flowchart LR
-    Client["Customers / Restaurants / Riders"] --> API["FastAPI API Server\n(Auth, Orders, Locations, Webhooks, AI Support)"]
-    Pay["Payment Provider"] -->|"HMAC-SHA256 Webhook"| API
+    Client["Customers / Restaurants / Riders"] --> Caddy["Caddy HTTPS Proxy\n(TLS + flush_interval -1)"]
+    Pay["Payment Provider"] -->|"HMAC-SHA256 Webhook"| Caddy
+    Caddy --> API["FastAPI API Server\n(Auth, Orders, Locations, Webhooks, AI Support)"]
 
     API -->|"ACID Txns & Row Locks"| PG[("PostgreSQL 16\nOrders, Riders, Offers,\nEvents, Idempotency")]
     API -->|"GEOADD / PubSub / Rate Limit"| Redis[("Redis 7\nGEO Index, 60s TTL,\nPub/Sub, arq Queue")]
     API -->|"Enqueue dispatch_order"| Redis
 
-    Redis -->|"Dequeue Jobs + 30s Timeout"| Worker["arq Async Dispatch Worker\n(Nearest Rider, Batching,\nSurge, Offline Sweep)"]
+    Redis -->|"Dequeue Jobs + 30s Timeout"| Worker["arq Async Dispatch Worker\n(Nearest Rider, Batching, Surge,\nOffline Sweep, 10s Stuck-Order Cron)"]
     Worker -->|"Offers & Timeouts"| PG
     Worker -->|"GEOSEARCH & Surge"| Redis
 
     API -->|"SSE / WebSocket"| Track["Live Order Tracking\n(order:track:<id>)"]
     Redis -.->|"Pub/Sub Fanout"| Track
 
-    API -->|"Tool Calls (DB + Redis)"| LLM["Meta Model API\n(api.meta.ai/v1)"]
+    API -->|"Tool Calls (DB + Redis)"| LLM["Meta Model API\n(api.meta.ai/v1 · muse-spark-1.3)"]
 ```
 
 ---
@@ -34,7 +35,7 @@ flowchart LR
 - **`order_offers`**: `id`, `order_id`, `rider_id`, `status` (`PENDING|ACCEPTED|EXPIRED|REJECTED|CANCELLED`), `attempt_number`, `distance_km`, `is_batched`, `surge_multiplier`, `expires_at`.
   - **DB-level invariant**: Partial unique index `UNIQUE (order_id) WHERE status = 'PENDING'` guarantees at most one active offer per order at any moment, even under parallel dispatch workers.
 - **`order_events`**: Immutable audit timeline of every state transition, payment event, and dispatch offer/expiry (powers M7 AI Support grounding & delay classification).
-- **`idempotency_keys`**: `key` (PK), `user_id`, `request_hash`, `response_status`, `response_body`, `order_id`.
+- **`idempotency_keys`**: `key` (PK, scoped per user as `<user_id>:<Idempotency-Key>` to prevent cross-tenant leaks), `user_id`, `request_hash`, `response_status`, `response_body`, `order_id`.
 - **`processed_webhooks`**: `event_id` (PK), `event_type`, `order_id`, `payload`, `processed_at`.
 
 ### Redis (Hot Geospatial & Realtime Layer)
@@ -78,13 +79,28 @@ Three layers of defense work together:
 
 ### 3. How High-Frequency Location Writes Scale (50,000 Orders/Day)
 - At 50,000 orders/day (~3,500–5,000 peak concurrent riders pinging every 5 seconds ≈ 700–1,000 writes/sec), writing every GPS ping directly to a relational spatial index would create heavy write amplification and vacuum pressure.
-- Instead, `POST /api/riders/:id/location` pipelines all hot-path updates into **a single Redis round-trip** (`GEOADD`, `HSET`, `SET ... EX 60`, `ZADD`), keeping median write latency in the low single-digit milliseconds.
-- `GEOSEARCH` reads exclusively from Redis memory, and offline detection uses native Redis key TTL (`EX 60`) plus a lightweight background sweep rather than polling Postgres.
-- Scaling further is straightforward: shard `riders:geo` by city/geohash prefix and batch/debounce Postgres `last_lat/last_lng` persistence if rider fleets grow to 50k+ concurrent riders.
+- Instead, `POST /api/riders/:id/location` runs a **Redis-only hot path**:
+  1. Validates rider existence via the cached `rider:exists:<id>` key (1h TTL) — **zero Postgres `SELECT` per ping**.
+  2. Pipelines `GEOADD riders:geo`, `HSET rider:meta:<id>`, `EXPIRE`, `SET rider:online:<id> 1 EX 60`, and `ZADD riders:last_seen` in **a single Redis round-trip**.
+  3. Reads active assigned orders from the `rider:orders:<id>` Redis hash to compute and fan out live ETA updates via Pub/Sub with zero DB reads.
+  4. Throttles Postgres `riders.last_lat/last_lng` persistence via `SET rider:dbsync:<id> 1 NX EX 30` (at most once every 30 seconds per rider — ~6× fewer DB writes at 5s ping cadence).
+- `GEOSEARCH` reads exclusively from Redis memory, and offline detection uses native Redis key TTL (`EX 60`) plus a 15-second background sweep.
+- Scaling further beyond 50k+ concurrent riders is straightforward: shard `riders:geo` by city/geohash prefix.
+
+---
+
+## Runtime Sizing & Load-Test Telemetry
+
+- **ASGI Server (`Dockerfile`)**: `uvicorn app.main:app --workers 2 --proxy-headers --forwarded-allow-ips "*" --timeout-keep-alive 75 --backlog 2048` prevents keep-alive EOF `502`s behind Caddy and reads real client IPs for rate limiting.
+- **Database & Pool (`docker-compose.yml`, `app/database.py`)**: PostgreSQL runs with `max_connections=200`; each API/worker process uses `pool_size=15, max_overflow=15` (`pool_timeout=10s`, `command_timeout=10s`, `statement_timeout=10000ms`).
+- **Reverse Proxy & Healthchecks**: Caddy terminates TLS and proxies `tomato.161.118.188.165.sslip.io` → `127.0.0.1:8085` with `flush_interval -1` for unbuffered SSE. All 4 containers (`api`, `worker`, `postgres`, `redis`) have independent `HEALTHCHECK`s (`worker` probes TCP connectivity to `redis:6379`).
+- **Observed Live Results**:
+  - **100-rider / 300-order simulator (`scripts/simulator.py`)**: `44.32s`, `329 / 329` delivered (300 new + 29 leftover auto-recovered by the 10s cron), `171` batched, `0` double assignments, `0 × 429`, `0 × 502`.
+  - **75-VU `k6` load test (`scripts/k6_load_test.js`, 30s over public HTTPS)**: `3,856` requests (`122.25 RPS`), `100.00%` checks passed, `0.00%` HTTP failures (`0` 5xx/429/502).
 
 ---
 
 ## Trade-Offs
 - **SSE + WebSocket over Redis Pub/Sub**: Simple, horizontally scalable across multiple FastAPI workers; trade-off is at-most-once delivery for live pings (mitigated by sending a full DB+Redis `snapshot` immediately on every connect/reconnect).
 - **Single-Offer Sequential Dispatch vs. Broadcast Auctions**: Offering to one best-scored rider at a time (30s window) prevents rider UX frustration from "offer vanished" races and naturally enforces zero double assignment, at the cost of a 30s wait if a rider ignores an offer.
-- **Grounded AI Support with Deterministic Fallback**: Every `POST /api/support/ask` call executes real DB/Redis tools (`get_order_details`, `get_rider_live_location_and_eta`, `classify_delay_reason`). If the configured Meta Llama API is reachable, it generates natural language strictly from tool results; if the upstream LLM is unavailable or unconfigured, a deterministic tool-grounded synthesizer answers without ever hallucinating order state.
+- **Grounded AI Support with Deterministic Fallback**: Every `POST /api/support/ask` call executes all 4 real DB/Redis tools (`get_order_details`, `get_rider_live_location_and_eta`, `get_order_events_timeline`, `classify_delay_reason`) behind a 3-layer prompt-injection & status-hallucination guard. If the configured Meta Model API (`muse-spark-1.3`) is reachable, it generates natural language strictly from tool results; if the upstream LLM is unavailable or circuit-open, a deterministic tool-grounded synthesizer answers without ever hallucinating order state.

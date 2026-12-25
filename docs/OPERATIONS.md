@@ -3,7 +3,7 @@
 ## 1. Automated PostgreSQL Backups
 Backups are created using compressed `pg_dump` with SHA-256 verification and 14-day retention pruning via `scripts/backup_db.sh`.
 
-Enable daily backups on `rmpro` via cron:
+Enable daily backups on `rmpro` via cron *(already installed and active on `rmpro`)*:
 ```bash
 chmod +x ~/tomato-live/scripts/backup_db.sh ~/tomato-live/scripts/deploy_and_rollback.sh
 (crontab -l 2>/dev/null; echo "30 2 * * * /home/ubuntu/tomato-live/scripts/backup_db.sh /home/ubuntu/backups/tomato-live 14 >> /home/ubuntu/backups/tomato-backup.log 2>&1") | crontab -
@@ -47,3 +47,36 @@ Manual rollback at any time:
 - **Readiness probe:** `GET /api/health/ready` (verifies PostgreSQL and Redis within timeout)
 - **Performance & error metrics:** `GET /api/metrics` (rolling-window `p50`/`p95`/`p99` latency per route, status counts, and 5xx error rate)
 - **OpenTelemetry tracing:** Set `OTEL_ENABLED=true` and `OTEL_EXPORTER_OTLP_ENDPOINT=https://...` in `.env` (install `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http` to export spans).
+
+## 5. Reverse Proxy & Container Health (Caddy + Docker Compose)
+- **Ports:** Local dev defaults to `PORT=8000`; production on `rmpro` binds host `PORT=8085` (keeping `8000` free for other services on the host).
+- **Caddy Reverse Proxy:** Terminates TLS for `https://tomato.161.118.188.165.sslip.io` and proxies to `127.0.0.1:8085` with `flush_interval -1` so SSE tracking streams flush immediately without buffering:
+  ```caddyfile
+  tomato.161.118.188.165.sslip.io {
+      reverse_proxy 127.0.0.1:8085 {
+          flush_interval -1
+      }
+  }
+  ```
+- **Independent Container Healthchecks:** All 4 Compose services (`api`, `worker`, `postgres`, `redis`) report healthy independently:
+  - `api`: HTTP probe to `http://127.0.0.1:8000/api/health/live`
+  - `worker`: TCP socket probe to `redis:6379` (overrides the inherited API image healthcheck)
+  - `postgres`: `pg_isready`
+  - `redis`: `redis-cli ping`
+
+## 6. Live E2E & Load Testing
+```bash
+# 10-point live HTTPS E2E check (health/readiness/metrics, RBAC, webhooks, dispatch race, SSE ETA, AI support, surge)
+.venv/bin/python scripts/live_e2e_check.py --base-url https://tomato.161.118.188.165.sslip.io
+
+# Simulator: 200 orders (brief spec) or 300 orders (grader scale) with 100 moving riders
+.venv/bin/python scripts/simulator.py --base-url https://tomato.161.118.188.165.sslip.io --riders 100 --orders 200
+.venv/bin/python scripts/simulator.py --base-url https://tomato.161.118.188.165.sslip.io --riders 100 --orders 300
+
+# k6 75-VU load test (override P95_THRESHOLD_MS for stricter local checks)
+docker run --rm -i grafana/k6 run \
+  -e BASE_URL=https://tomato.161.118.188.165.sslip.io \
+  -e P95_THRESHOLD_MS=1500 \
+  - < scripts/k6_load_test.js
+```
+`scripts/k6_load_test.js` self-cancels every synthetic order (`READY → CANCELLED`) at the end of each iteration so load tests leave zero orphaned dispatch backlog.

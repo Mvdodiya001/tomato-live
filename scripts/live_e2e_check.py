@@ -29,12 +29,16 @@ def sign_webhook(body_dict: dict, secret: str, ts: int | None = None) -> tuple[b
 async def run_checks(base_url: str, webhook_secret: str) -> None:
     print(f"\n=== Tomato Live Real-World Production Checks: {base_url} ===\n")
     async with httpx.AsyncClient(base_url=base_url, timeout=30.0) as client:
-        # 1. Health & OpenAPI docs
+        # 1. Health, Readiness, Metrics & OpenAPI docs
         h = await client.get("/api/health")
         assert h.status_code == 200 and h.json()["status"] == "ok", f"Health failed: {h.text}"
+        ready_probe = await client.get("/api/health/ready")
+        assert ready_probe.status_code == 200 and ready_probe.json()["status"] == "ready", f"Ready failed: {ready_probe.text}"
+        metrics = await client.get("/api/metrics")
+        assert metrics.status_code == 200 and "latency_ms" in metrics.json(), f"Metrics failed: {metrics.text}"
         docs = await client.get("/docs")
         assert docs.status_code == 200, f"Docs failed: {docs.status_code}"
-        print("[PASS] 1. Health check & OpenAPI /docs")
+        print("[PASS] 1. Health, readiness, metrics & OpenAPI /docs")
 
         # 2. Eval actors hook + Rate-limit headers (Bonus)
         actors_resp = await client.post(
@@ -182,7 +186,9 @@ async def run_checks(base_url: str, webhook_secret: str) -> None:
         assert received_events[0]["event"] == "snapshot"
         assert received_events[1]["event"] == "rider_location"
         assert received_events[1]["eta_minutes"] is not None and received_events[1]["eta_minutes"] > 0
-        print(f"[PASS] 7. M3 + M5 Live SSE tracking & ETA update (ETA={received_events[1]['eta_minutes']} min)")
+        assert received_events[1]["eta_seconds"] is not None and received_events[1]["eta_seconds"] > 0
+        assert received_events[1]["lat"] is not None and received_events[1]["lng"] is not None
+        print(f"[PASS] 7. M3 + M5 Live SSE tracking & ETA update (ETA={received_events[1]['eta_minutes']} min / {received_events[1]['eta_seconds']}s)")
 
         # 8. M7 AI Support grounded answer + delay classification
         sup = await client.post(

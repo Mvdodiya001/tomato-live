@@ -99,5 +99,4 @@ jobs:
           ssh-keyscan -H "$RMPRO_HOST" >> ~/.ssh/known_hosts
           rsync -avz --exclude '.git' --exclude '.env' -e "ssh -i ~/.ssh/deploy_key" ./ "${RMPRO_USER:-ubuntu}@${RMPRO_HOST}:~/tomato-live/"
           ssh -i ~/.ssh/deploy_key "${RMPRO_USER:-ubuntu}@${RMPRO_HOST}" "cd ~/tomato-live && docker compose up -d --build"
-          sleep 5
-          curl -sf "https://tomato.${RMPRO_HOST}.sslip.io/api/health"
+          curl -sf --retry 10 --retry-delay 2 --retry-all-errors "https://tomato.${RMPRO_HOST}.sslip.io/api/health/ready"

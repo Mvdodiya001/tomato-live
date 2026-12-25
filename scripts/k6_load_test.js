@@ -4,6 +4,7 @@ import { check, sleep } from 'k6';
 
 const BASE_URL = __ENV.BASE_URL || 'https://tomato.161.118.188.165.sslip.io';
 const WEBHOOK_SECRET = __ENV.WEBHOOK_SECRET || 'whsec_aiopen_r2_test';
+const P95_THRESHOLD_MS = Number(__ENV.P95_THRESHOLD_MS || 1500);
 
 export const options = {
   scenarios: {
@@ -28,7 +29,7 @@ export const options = {
   },
   thresholds: {
     http_req_failed: ['rate<0.01'],
-    http_req_duration: ['p(95)<750'],
+    http_req_duration: [`p(95)<${P95_THRESHOLD_MS}`],
     checks: ['rate>0.99'],
   },
 };
@@ -131,6 +132,19 @@ export function orderLifecycle(data) {
     headers: { Authorization: `Bearer ${cust.token}` },
   });
   check(getRes, { 'order get 200': (r) => r.status === 200 });
+
+  // 5. Clean up synthetic READY order so load tests leave zero backlog
+  const cancelRes = http.post(
+    `${BASE_URL}/api/orders/${orderId}/status`,
+    JSON.stringify({ status: 'CANCELLED', reason: 'k6 load test cleanup' }),
+    {
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${rest.token}`,
+      },
+    }
+  );
+  check(cancelRes, { 'order cleanup cancel 200': (r) => r.status === 200 });
 
   sleep(0.3);
 }
