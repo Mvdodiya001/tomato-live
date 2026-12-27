@@ -67,7 +67,7 @@ Manual rollback at any time:
 
 ## 6. Live E2E & Load Testing
 ```bash
-# Full automated suite: 73 tests across 13 suites (incl. chaos, OWASP security, AI red-team & Schemathesis OpenAPI fuzzing)
+# Full automated suite: 74 tests across 13 suites (incl. chaos, OWASP security, AI red-team & Schemathesis OpenAPI fuzzing)
 .venv/bin/ruff check app tests scripts && .venv/bin/pytest -v
 
 # 10-point live HTTPS E2E check (health/readiness/metrics, RBAC, webhooks, dispatch race, SSE ETA, AI support, surge)

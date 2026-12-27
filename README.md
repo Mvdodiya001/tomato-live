@@ -19,7 +19,7 @@ Real-time food delivery dispatch, live rider tracking (SSE + WebSocket), HMAC-ve
 | **M5** | Live Tracking (SSE + WebSocket) & Dynamic ETA | Done | `app/services/tracking.py`, `app/routers/orders.py` |
 | **M6** | Signed Payment Webhook (HMAC-SHA256, replay & idempotency protection) | Done | `app/routers/payments.py` |
 | **M7** | Grounded AI Support (`POST /api/support/ask`) + Ops Delay Classification | Done | `app/services/ai_support.py`, `app/routers/support.py` |
-| **G1** | Integration Tests for Dispatch Races & Concurrency | Done | **73 automated tests across 13 suites** (`test_core_flows.py`, `test_dispatch_races.py`, `test_production_readiness.py`, `test_endpoint_security.py`, `test_endpoint_reliability.py`, `test_hidden_cases.py`, `test_chaos_recovery.py`, `test_security_owasp.py`, `test_perf_and_pools.py`, `test_realtime_edge_cases.py`, `test_ai_redteam.py`, `test_races_and_invariants.py`, `test_boundaries_and_fuzz.py`) |
+| **G1** | Integration Tests for Dispatch Races & Concurrency | Done | **74 automated tests across 13 suites** (`test_core_flows.py`, `test_dispatch_races.py`, `test_production_readiness.py`, `test_endpoint_security.py`, `test_endpoint_reliability.py`, `test_hidden_cases.py`, `test_chaos_recovery.py`, `test_security_owasp.py`, `test_perf_and_pools.py`, `test_realtime_edge_cases.py`, `test_ai_redteam.py`, `test_races_and_invariants.py`, `test_boundaries_and_fuzz.py`) |
 | **G2** | Load Simulator (200 orders + 100 moving riders) | Done | `scripts/simulator.py` |
 | **Bonus 1** | Route Batching (2 compatible orders on one route to one rider, N+1-free) | Done | `app/services/dispatch.py` (`_is_order_batchable`) |
 | **Bonus 2** | Surge-Aware Assignment (`GET /api/dispatch/surge`, 5s Redis cache) | Done | `app/services/geo.py`, `app/services/dispatch.py` |
@@ -144,7 +144,7 @@ Or register manually via `POST /api/auth/register` with `role` in `["customer", 
 ## Running Tests, Live E2E Checks & Simulator
 
 ```bash
-# Full Suite: Integration, Concurrency Race, Security, Reliability, Chaos, AI Red-Team, Invariants & OpenAPI Fuzzing (73 tests across 13 suites)
+# Full Suite: Integration, Concurrency Race, Security, Reliability, Chaos, AI Red-Team, Invariants & OpenAPI Fuzzing (74 tests across 13 suites)
 .venv/bin/pytest -v
 
 # Real-World Live Production Verification (10-point E2E check)
@@ -165,7 +165,7 @@ docker run --rm -i grafana/k6 run -e BASE_URL=https://tomato.161.118.188.165.ssl
 
 | Check | Result |
 | --- | --- |
-| **Ruff + Pytest (Local & CI)** | `0` lint errors, **`73 / 73` tests passed** across 13 suites (incl. Schemathesis OpenAPI fuzzing); GitHub Actions CI green |
+| **Ruff + Pytest (Local & CI)** | `0` lint errors, **`74 / 74` tests passed** across 13 suites (incl. Schemathesis OpenAPI fuzzing); GitHub Actions CI green |
 | **Live E2E (`scripts/live_e2e_check.py`)** | **`10 / 10` checks passed** (incl. SSE ETA + `model=muse-spark-1.3`) |
 | **Simulator (`100` riders, `300` orders)** | **`44.32s`**, **`329 / 329` delivered** (300 new + 29 leftover auto-recovered by 10s cron), `171` batched, **`0` double assignments**, **`0 × 429`**, **`0 × 502`** |
 | **k6 Load Test (`75` VUs, `30s`, HTTPS)** | **`3,856` requests (`122.25 RPS`)**, **`100.00%` checks passed**, **`0.00%` HTTP failures** (`0` 5xx/429/502) |
@@ -185,10 +185,11 @@ See [`.env.example`](.env.example) for all configuration options. Key production
 - `LLM_API_KEY=<your Meta Model API key>` (or `MODEL_API_KEY` / `META_API_KEY`)
 - `LLM_BASE_URL=https://api.meta.ai/v1`
 - `LLM_MODEL=muse-spark-1.3`
+- `LLM_TOTAL_BUDGET_SECONDS=10.0`
 
 ---
 
 ## AI Usage Log
 
 - **Tools used:** Antigravity AI coding assistant for scaffolding, concurrency review, test generation, and documentation.
-- **Verification:** All concurrency invariants (deterministic row locking, partial unique index, capacity check constraints, HMAC verification, 3-layer + indirect DB-field prompt-injection guard, and tool-grounded AI support) were reviewed line-by-line and validated against **73 automated tests across 13 suites** (incl. chaos recovery, OWASP security, Argon2id threadpool concurrency, AI red-teaming, global invariants, time boundaries & Schemathesis OpenAPI fuzzing), live 10-point HTTPS E2E checks, the **100-rider / 300-order simulator**, and a **75-VU `k6` load test**.
+- **Verification:** All concurrency invariants (deterministic row locking, partial unique index, capacity check constraints, HMAC verification, 3-layer + indirect DB-field prompt-injection guard, 10s LLM budget fallback, and tool-grounded AI support) were reviewed line-by-line and validated against **74 automated tests across 13 suites** (incl. chaos recovery, OWASP security, Argon2id threadpool concurrency, AI red-teaming, global invariants, time boundaries & Schemathesis OpenAPI fuzzing), live 10-point HTTPS E2E checks, the **100-rider / 300-order simulator**, and a **75-VU `k6` load test**.
