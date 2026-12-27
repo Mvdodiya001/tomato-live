@@ -20,10 +20,15 @@ from app.services.geo import (
     get_rider_live_location,
     get_zone_surge_info,
     haversine_km,
+    mark_rider_orders_cache_dirty,
 )
 from app.services.tracking import publish_order_event
 
 logger = logging.getLogger("tomato.dispatch")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
 
 
 def _is_order_batchable(existing_orders: list[Order], new_order: Order) -> bool:
@@ -59,7 +64,7 @@ async def dispatch_order_job(
     Never runs inside the HTTP request.
     """
     settings = get_settings()
-    now = datetime.now(UTC)
+    now = _utcnow()
 
     order_res = await db.execute(select(Order).where(Order.id == order_id))
     order = order_res.scalar_one_or_none()
@@ -219,65 +224,103 @@ async def dispatch_order_job(
         scored.append((effective_score, rider, dist_km, is_batched))
 
     scored.sort(key=lambda item: item[0])
-    _, best_rider, best_dist_km, best_is_batched = scored[0]
+    # Extract primitive IDs before locking/rolling back so SQLAlchemy expiration never triggers lazy loads
+    candidate_queue = [(r.id, dist_km, is_batched) for _, r, dist_km, is_batched in scored]
 
-    expires_at = now + timedelta(seconds=settings.offer_timeout_seconds)
-    offer = OrderOffer(
-        order_id=order.id,
-        rider_id=best_rider.id,
-        status="PENDING",
-        attempt_number=attempt_number,
-        distance_km=round(best_dist_km, 3),
-        is_batched=best_is_batched,
-        surge_multiplier=surge_multiplier,
-        expires_at=expires_at,
-    )
-    try:
-        db.add(offer)
-        # Persist surge multiplier on the order
-        await db.execute(
-            update(Order).where(Order.id == order.id).values(surge_multiplier=surge_multiplier)
-        )
-        db.add(
-            OrderEvent(
-                order_id=order.id,
-                event_type="OFFER_SENT",
-                actor_id=best_rider.id,
-                actor_role="rider",
-                payload={
-                    "offer_id": offer.id,
-                    "rider_id": best_rider.id,
-                    "attempt": attempt_number,
-                    "distance_km": round(best_dist_km, 3),
-                    "is_batched": best_is_batched,
-                    "surge_multiplier": surge_multiplier,
-                    "expires_at": expires_at.isoformat(),
-                },
+    for candidate_rider_id, cand_dist_km, cand_is_batched in candidate_queue:
+        # Lock Rider row FOR UPDATE (deterministic Rider -> Order -> OrderOffer lock order)
+        # so concurrent dispatch workers cannot over-offer a single rider.
+        locked_rider = (
+            await db.execute(
+                select(Rider).where(Rider.id == candidate_rider_id).with_for_update()
             )
-        )
-        await db.commit()
-    except IntegrityError:
-        # Partial unique index ix_order_offers_one_pending_per_order prevented duplicate concurrent offer
-        await db.rollback()
-        return {"status": "concurrent_offer_already_created", "order_id": order_id}
+        ).scalar_one_or_none()
+        if locked_rider is None:
+            await db.rollback()
+            continue
 
-    if arq_pool is not None:
+        live_pending = int(
+            (
+                await db.execute(
+                    select(func.count(OrderOffer.id)).where(
+                        OrderOffer.rider_id == locked_rider.id,
+                        OrderOffer.status == "PENDING",
+                        OrderOffer.expires_at > now,
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        if (locked_rider.active_orders_count + live_pending) >= locked_rider.capacity:
+            await db.rollback()
+            continue
+
+        expires_at = now + timedelta(seconds=settings.offer_timeout_seconds)
+        offer = OrderOffer(
+            order_id=order_id,
+            rider_id=locked_rider.id,
+            status="PENDING",
+            attempt_number=attempt_number,
+            distance_km=round(cand_dist_km, 3),
+            is_batched=cand_is_batched,
+            surge_multiplier=surge_multiplier,
+            expires_at=expires_at,
+        )
+        try:
+            db.add(offer)
+            # Persist surge multiplier on the order
+            await db.execute(
+                update(Order).where(Order.id == order_id).values(surge_multiplier=surge_multiplier)
+            )
+            db.add(
+                OrderEvent(
+                    order_id=order_id,
+                    event_type="OFFER_SENT",
+                    actor_id=locked_rider.id,
+                    actor_role="rider",
+                    payload={
+                        "offer_id": offer.id,
+                        "rider_id": locked_rider.id,
+                        "attempt": attempt_number,
+                        "distance_km": round(cand_dist_km, 3),
+                        "is_batched": cand_is_batched,
+                        "surge_multiplier": surge_multiplier,
+                        "expires_at": expires_at.isoformat(),
+                    },
+                )
+            )
+            await db.commit()
+        except IntegrityError:
+            # Partial unique index ix_order_offers_one_pending_per_order prevented duplicate concurrent offer
+            await db.rollback()
+            return {"status": "concurrent_offer_already_created", "order_id": order_id}
+
+        if arq_pool is not None:
+            await arq_pool.enqueue_job(
+                "check_offer_timeout",
+                offer.id,
+                _defer_by=settings.offer_timeout_seconds,
+            )
+
+        return {
+            "status": "offer_created",
+            "offer_id": offer.id,
+            "order_id": order_id,
+            "rider_id": locked_rider.id,
+            "distance_km": round(cand_dist_km, 3),
+            "is_batched": cand_is_batched,
+            "surge_multiplier": surge_multiplier,
+            "expires_at": expires_at.isoformat(),
+        }
+
+    if arq_pool is not None and retry_count < 12:
         await arq_pool.enqueue_job(
-            "check_offer_timeout",
-            offer.id,
-            _defer_by=settings.offer_timeout_seconds,
+            "dispatch_order",
+            order_id,
+            retry_count + 1,
+            _defer_by=5,
         )
-
-    return {
-        "status": "offer_created",
-        "offer_id": offer.id,
-        "order_id": order.id,
-        "rider_id": best_rider.id,
-        "distance_km": round(best_dist_km, 3),
-        "is_batched": best_is_batched,
-        "surge_multiplier": surge_multiplier,
-        "expires_at": expires_at.isoformat(),
-    }
+    return {"status": "no_capacity_available", "order_id": order_id, "retry_count": retry_count}
 
 
 async def check_offer_timeout_job(
@@ -290,7 +333,7 @@ async def check_offer_timeout_job(
     Runs 30s after an offer is created. If still PENDING and expired, marks EXPIRED
     and triggers dispatch_order to offer the order to the next nearest rider.
     """
-    now = datetime.now(UTC)
+    now = _utcnow()
     res = await db.execute(select(OrderOffer).where(OrderOffer.id == offer_id).with_for_update())
     offer = res.scalar_one_or_none()
     if offer is None:
@@ -331,7 +374,7 @@ async def redispatch_stuck_orders_job(
     Recover any READY unassigned order that has no live (non-expired) PENDING offer.
     Prevents permanent stranding after worker restarts or >60s rider droughts.
     """
-    now = datetime.now(UTC)
+    now = _utcnow()
     live_pending_subq = select(OrderOffer.order_id).where(
         OrderOffer.status == "PENDING",
         OrderOffer.expires_at > now,
@@ -369,7 +412,7 @@ async def accept_offer_atomic(
     1. Lock Rider row -> 2. Lock Order row -> 3. Lock OrderOffer row.
     Prevents double assignment AND guarantees active_orders_count <= capacity.
     """
-    now = datetime.now(UTC)
+    now = _utcnow()
 
     # Initial unlocked lookup to obtain order_id and verify rider ownership
     peek_res = await db.execute(select(OrderOffer).where(OrderOffer.id == offer_id))
@@ -508,6 +551,7 @@ async def accept_offer_atomic(
     try:
         await cache_rider_active_order(redis, rider.id, order)
     except Exception:
+        mark_rider_orders_cache_dirty(rider.id)
         logger.exception("Failed to cache active order %s for rider %s", order.id, rider.id)
 
     # Publish realtime tracking update with updated ETA
@@ -547,7 +591,7 @@ async def reject_offer_atomic(
     rider_id: str,
     offer_id: str,
 ) -> dict[str, Any]:
-    now = datetime.now(UTC)
+    now = _utcnow()
     res = await db.execute(select(OrderOffer).where(OrderOffer.id == offer_id).with_for_update())
     offer = res.scalar_one_or_none()
     if offer is None:

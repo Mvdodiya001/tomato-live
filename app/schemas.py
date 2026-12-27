@@ -1,3 +1,4 @@
+import json
 import math
 from datetime import datetime
 from typing import Any, Literal
@@ -8,21 +9,44 @@ RoleType = Literal["customer", "restaurant", "rider", "admin"]
 OrderStatusType = Literal["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
 
 
-class Coordinates(BaseModel):
-    lat: float = Field(..., ge=-90.0, le=90.0)
-    lng: float = Field(..., ge=-180.0, le=180.0)
+def _assert_no_null_bytes(val: Any) -> None:
+    if isinstance(val, str):
+        if "\x00" in val:
+            raise ValueError("Null bytes are not permitted")
+    elif isinstance(val, list | tuple):
+        for item in val:
+            _assert_no_null_bytes(item)
+    elif isinstance(val, dict):
+        for k, v in val.items():
+            _assert_no_null_bytes(k)
+            _assert_no_null_bytes(v)
+
+
+class StrictBaseModel(BaseModel):
+    @model_validator(mode="after")
+    def reject_null_bytes(self) -> "StrictBaseModel":
+        for name in type(self).model_fields:
+            _assert_no_null_bytes(getattr(self, name, None))
+        if self.model_extra:
+            _assert_no_null_bytes(self.model_extra)
+        return self
+
+
+class Coordinates(StrictBaseModel):
+    lat: float = Field(..., ge=-90.0, le=90.0, allow_inf_nan=False)
+    lng: float = Field(..., ge=-180.0, le=180.0, allow_inf_nan=False)
 
 
 # --- Auth ---
-class RegisterRequest(BaseModel):
+class RegisterRequest(StrictBaseModel):
     email: str = Field(..., min_length=3, max_length=255)
     password: str = Field(..., min_length=6, max_length=128)
     role: RoleType = "customer"
     name: str = Field(..., min_length=1, max_length=120)
     # Optional role-specific fields
     capacity: int = Field(default=2, ge=1, le=10)
-    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
-    lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    lng: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
 
     @field_validator("email")
     @classmethod
@@ -35,6 +59,14 @@ class RegisterRequest(BaseModel):
             raise ValueError("Invalid email address")
         return cleaned
 
+    @field_validator("name")
+    @classmethod
+    def validate_non_blank_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Name cannot be blank")
+        return cleaned
+
     @field_validator("lat", "lng")
     @classmethod
     def validate_finite_opt_coord(cls, v: float | None) -> float | None:
@@ -43,9 +75,9 @@ class RegisterRequest(BaseModel):
         return v
 
 
-class LoginRequest(BaseModel):
-    email: str
-    password: str
+class LoginRequest(StrictBaseModel):
+    email: str = Field(..., min_length=1, max_length=255)
+    password: str = Field(..., min_length=1, max_length=256)
 
 
 class AuthResponse(BaseModel):
@@ -57,7 +89,7 @@ class AuthResponse(BaseModel):
 
 
 # --- Eval Actors Test Hook ---
-class EvalActorsRequest(BaseModel):
+class EvalActorsRequest(StrictBaseModel):
     riders: int = Field(default=0, ge=0, le=500)
     restaurants: int = Field(default=0, ge=0, le=200)
     customers: int = Field(default=0, ge=0, le=500)
@@ -83,11 +115,19 @@ class EvalActorsResponse(BaseModel):
 
 
 # --- Orders ---
-class OrderItemInput(BaseModel):
+class OrderItemInput(StrictBaseModel):
     model_config = ConfigDict(extra="allow")
     name: str = Field(default="Item", min_length=1, max_length=160)
     quantity: int = Field(default=1, ge=1, le=100)
-    price: float = Field(default=100.0, ge=0.0)
+    price: float = Field(default=100.0, ge=0.0, le=1_000_000.0, allow_inf_nan=False)
+
+    @field_validator("name")
+    @classmethod
+    def validate_non_blank_item_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Item name cannot be blank")
+        return cleaned
 
     @field_validator("price")
     @classmethod
@@ -96,14 +136,20 @@ class OrderItemInput(BaseModel):
             raise ValueError("Price must be a finite number")
         return v
 
+    @model_validator(mode="after")
+    def limit_extra_size(self) -> "OrderItemInput":
+        if self.model_extra and len(json.dumps(self.model_extra, default=str)) > 4096:
+            raise ValueError("Item extra metadata exceeds 4096 bytes")
+        return self
 
-class CreateOrderRequest(BaseModel):
-    restaurant_id: str = Field(..., min_length=1)
-    items: list[OrderItemInput] = Field(default_factory=list)
-    total: float | None = Field(default=None, ge=0.0)
+
+class CreateOrderRequest(StrictBaseModel):
+    restaurant_id: str = Field(..., min_length=1, max_length=128)
+    items: list[OrderItemInput] = Field(default_factory=list, max_length=100)
+    total: float | None = Field(default=None, ge=0.0, le=10_000_000.0, allow_inf_nan=False)
     delivery_location: Coordinates | None = None
-    dropoff_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
-    dropoff_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    dropoff_lat: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    dropoff_lng: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
 
     @field_validator("total", "dropoff_lat", "dropoff_lng")
     @classmethod
@@ -114,15 +160,18 @@ class CreateOrderRequest(BaseModel):
 
     @model_validator(mode="after")
     def compute_total_if_missing(self) -> "CreateOrderRequest":
-        if self.total is None:
-            if self.items:
-                self.total = round(sum(i.price * i.quantity for i in self.items), 2)
-            else:
-                self.total = 0.0
+        if self.items:
+            items_total = round(sum(i.price * i.quantity for i in self.items), 2)
+            if self.total is None:
+                self.total = items_total
+            elif abs(self.total - items_total) > 0.01:
+                raise ValueError(f"Provided total ({self.total}) does not match items sum ({items_total})")
+        elif self.total is None:
+            self.total = 0.0
         return self
 
 
-class UpdateOrderStatusRequest(BaseModel):
+class UpdateOrderStatusRequest(StrictBaseModel):
     status: OrderStatusType
     reason: str | None = Field(default=None, max_length=500)
 
@@ -156,13 +205,13 @@ class OrderResponse(BaseModel):
 
 
 # --- Riders & Offers ---
-class RiderLocationPing(BaseModel):
+class RiderLocationPing(StrictBaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    lat: float = Field(..., ge=-90.0, le=90.0, validation_alias=AliasChoices("lat", "latitude"))
-    lng: float = Field(..., ge=-180.0, le=180.0, validation_alias=AliasChoices("lng", "longitude"))
-    speed_kmh: float | None = Field(default=None, ge=0.0, le=150.0)
-    heading: float | None = Field(default=None, ge=0.0, le=360.0)
+    lat: float = Field(..., ge=-90.0, le=90.0, allow_inf_nan=False, validation_alias=AliasChoices("lat", "latitude"))
+    lng: float = Field(..., ge=-180.0, le=180.0, allow_inf_nan=False, validation_alias=AliasChoices("lng", "longitude"))
+    speed_kmh: float | None = Field(default=None, ge=0.0, le=150.0, allow_inf_nan=False)
+    heading: float | None = Field(default=None, ge=0.0, le=360.0, allow_inf_nan=False)
 
 
 class RiderStatusResponse(BaseModel):
@@ -208,22 +257,22 @@ class RejectOfferResponse(BaseModel):
 
 
 # --- Payments Webhook ---
-class PaymentWebhookData(BaseModel):
-    order_id: str
-    amount: float | None = None
+class PaymentWebhookData(StrictBaseModel):
+    order_id: str = Field(..., min_length=1, max_length=36)
+    amount: float | None = Field(default=None, ge=0.0, le=1_000_000_000.0, allow_inf_nan=False)
 
 
-class PaymentWebhookPayload(BaseModel):
-    id: str = Field(..., min_length=1)
-    type: str = Field(..., min_length=1)
+class PaymentWebhookPayload(StrictBaseModel):
+    id: str = Field(..., min_length=1, max_length=255)
+    type: str = Field(..., min_length=1, max_length=64)
     data: PaymentWebhookData
 
 
 # --- AI Support ---
-class SupportAskRequest(BaseModel):
+class SupportAskRequest(StrictBaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    order_id: str | None = None
+    order_id: str | None = Field(default=None, max_length=128)
     question: str = Field(
         ...,
         min_length=1,

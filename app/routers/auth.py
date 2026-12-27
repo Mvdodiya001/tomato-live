@@ -3,7 +3,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import create_access_token, get_current_user, hash_password, verify_password
+from app.auth import create_access_token, get_current_user, hash_password_async, verify_password_async
 from app.database import get_db
 from app.errors import AppError
 from app.models import Restaurant, Rider, User
@@ -28,7 +28,7 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)) ->
 
     user = User(
         email=email,
-        password_hash=hash_password(body.password),
+        password_hash=await hash_password_async(body.password),
         role=body.role,
         name=body.name.strip(),
     )
@@ -69,7 +69,7 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> AuthR
     email = body.email.strip().lower()
     result = await db.execute(select(User).where(User.email == email))
     user = result.scalar_one_or_none()
-    if user is None or not verify_password(body.password, user.password_hash):
+    if user is None or not await verify_password_async(body.password, user.password_hash):
         raise AppError(401, "INVALID_CREDENTIALS", "Invalid email or password")
 
     token = create_access_token(user.id, user.role, user.email)

@@ -7,8 +7,10 @@ from typing import Any
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
+from app.errors import error_payload
+from app.logging_config import redact_sensitive
 from app.telemetry import start_span
 
 logger = logging.getLogger("tomato.http")
@@ -86,6 +88,18 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
                 status_code = response.status_code
                 response.headers["X-Request-ID"] = req_id
                 return response
+            except Exception:
+                logger.exception("unhandled_request_error", extra={"extra_fields": {"request_id": req_id, "path": path}})
+                status_code = 500
+                return JSONResponse(
+                    status_code=500,
+                    content=error_payload(
+                        "INTERNAL_SERVER_ERROR",
+                        "An unexpected internal error occurred",
+                        {},
+                    ),
+                    headers={"X-Request-ID": req_id},
+                )
             finally:
                 duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 # Normalize route template to avoid cardinality explosion from UUIDs
@@ -93,15 +107,16 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
                 route_label = f"{method} {getattr(route_obj, 'path', path)}"
                 if not path.endswith("/track"):
                     metrics_registry.record(route_label, status_code, duration_ms)
+                extra_fields: dict[str, Any] = {
+                    "request_id": req_id,
+                    "method": method,
+                    "path": path,
+                    "status_code": status_code,
+                    "duration_ms": duration_ms,
+                }
+                if request.url.query:
+                    extra_fields["query"] = redact_sensitive(request.url.query)
                 logger.info(
                     "http_request",
-                    extra={
-                        "extra_fields": {
-                            "request_id": req_id,
-                            "method": method,
-                            "path": path,
-                            "status_code": status_code,
-                            "duration_ms": duration_ms,
-                        }
-                    },
+                    extra={"extra_fields": extra_fields},
                 )

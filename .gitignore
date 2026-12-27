@@ -7,5 +7,7 @@ venv/
 .env
 .pytest_cache/
 .ruff_cache/
+.hypothesis/
+backups/
 *.log
 .DS_Store

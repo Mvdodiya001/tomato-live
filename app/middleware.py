@@ -1,5 +1,7 @@
+import ipaddress
 import time
 
+import jwt
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
@@ -25,6 +27,97 @@ class SafeGZipMiddleware:
         await self.gzip(scope, receive, send)
 
 
+class NullByteGuardMiddleware:
+    """Pure-ASGI guard rejecting null bytes (%00 / \\x00) in HTTP paths, queries, or headers."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            raw_path: bytes = scope.get("raw_path") or b""
+            path_str: str = scope.get("path") or ""
+            query_bytes: bytes = scope.get("query_string") or b""
+            has_null = (
+                b"\x00" in raw_path
+                or b"%00" in raw_path.lower()
+                or "\x00" in path_str
+                or b"\x00" in query_bytes
+                or b"%00" in query_bytes.lower()
+            )
+            if not has_null:
+                for k, v in scope.get("headers") or ():
+                    if b"\x00" in k or b"\x00" in v:
+                        has_null = True
+                        break
+            if has_null:
+                resp = JSONResponse(
+                    status_code=422,
+                    content=error_payload("VALIDATION_ERROR", "Null bytes are not permitted", {}),
+                )
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def _parse_trusted_networks(raw_cidrs: str) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for part in raw_cidrs.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _is_trusted_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    return any(ip_obj in net for net in nets)
+
+
+def _extract_client_ip(request: Request, trusted_cidrs_raw: str) -> str:
+    """
+    Determine the real client IP without trusting spoofable leftmost X-Forwarded-For values.
+    Only honors X-Forwarded-For when the immediate TCP peer belongs to a configured trusted proxy.
+    Walks X-Forwarded-For right-to-left and picks the rightmost valid non-trusted hop.
+    """
+    peer_host = request.client.host if request.client else "unknown"
+    trusted_nets = _parse_trusted_networks(trusted_cidrs_raw)
+    try:
+        peer_ip = ipaddress.ip_address(peer_host)
+    except ValueError:
+        return peer_host
+
+    if not _is_trusted_ip(peer_ip, trusted_nets):
+        return str(peer_ip)
+
+    xff = request.headers.get("x-forwarded-for", "")
+    if not xff:
+        return str(peer_ip)
+
+    valid_hops: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for raw_hop in reversed(xff.split(",")):
+        tok = raw_hop.strip()
+        if not tok:
+            continue
+        try:
+            hop_ip = ipaddress.ip_address(tok)
+        except ValueError:
+            return str(peer_ip)
+        valid_hops.append(hop_ip)
+        if not _is_trusted_ip(hop_ip, trusted_nets):
+            return str(hop_ip)
+
+    if valid_hops:
+        return str(valid_hops[0])
+    return str(peer_ip)
+
+
 class RedisRateLimitMiddleware(BaseHTTPMiddleware):
     """
     Bonus: Redis sliding-window rate limiter.
@@ -43,17 +136,28 @@ class RedisRateLimitMiddleware(BaseHTTPMiddleware):
         if any(path.startswith(prefix) for prefix in self.EXEMPT_PREFIXES):
             return await call_next(request)
 
-        # Identify caller by Bearer token fingerprint or real client IP (respecting proxy headers)
-        auth_header = request.headers.get("authorization", "")
-        if auth_header.startswith("Bearer ") and len(auth_header) > 20:
-            identity = f"tok:{auth_header[-16:]}"
-        else:
-            xff = request.headers.get("x-forwarded-for", "")
-            if xff:
-                client_host = xff.split(",")[0].strip()
-            else:
-                client_host = request.client.host if request.client else "unknown"
-            identity = f"ip:{client_host}"
+        client_ip = _extract_client_ip(request, settings.trusted_proxy_cidrs)
+        is_auth_or_webhook = path.startswith("/api/auth/") or path.startswith("/api/payments/webhook")
+
+        # Never allow fake/unverified Bearer tokens to bypass rate limits
+        identity = f"ip:{client_ip}"
+        if not is_auth_or_webhook:
+            auth_header = request.headers.get("authorization", "")
+            if auth_header.startswith("Bearer "):
+                raw_token = auth_header[7:].strip()
+                if raw_token:
+                    try:
+                        decoded = jwt.decode(
+                            raw_token,
+                            settings.jwt_secret,
+                            algorithms=[settings.jwt_algorithm],
+                            options={"require": ["sub", "exp"]},
+                        )
+                        sub = decoded.get("sub")
+                        if isinstance(sub, str) and sub:
+                            identity = f"usr:{sub}"
+                    except jwt.InvalidTokenError:
+                        identity = f"ip:{client_ip}"
 
         if path.startswith("/api/auth/"):
             limit = settings.auth_rate_limit_per_minute

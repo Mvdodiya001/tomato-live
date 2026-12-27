@@ -35,7 +35,7 @@ async def dispatch_order(ctx: dict[str, Any], order_id: str, retry_count: int = 
         return await dispatch_order_job(
             db=db,
             redis=ctx["redis"],
-            arq_pool=ctx["arq_pool"],
+            arq_pool=ctx.get("arq_pool"),
             order_id=order_id,
             retry_count=retry_count,
         )
@@ -47,7 +47,7 @@ async def check_offer_timeout(ctx: dict[str, Any], offer_id: str) -> dict[str, A
         return await check_offer_timeout_job(
             db=db,
             redis=ctx["redis"],
-            arq_pool=ctx["arq_pool"],
+            arq_pool=ctx.get("arq_pool"),
             offer_id=offer_id,
         )
 
@@ -65,7 +65,7 @@ async def redispatch_stuck_orders_cron(ctx: dict[str, Any]) -> dict[str, Any]:
         count = await redispatch_stuck_orders_job(
             db=db,
             redis=ctx["redis"],
-            arq_pool=ctx["arq_pool"],
+            arq_pool=ctx.get("arq_pool"),
         )
         return {"requeued_count": count}
 

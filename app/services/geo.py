@@ -4,7 +4,7 @@ import time
 from typing import Any
 
 from redis.asyncio import Redis
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -19,6 +19,20 @@ RIDER_EXISTS_PREFIX = "rider:exists:"
 RIDER_DBSYNC_PREFIX = "rider:dbsync:"
 SURGE_ZONE_PREFIX = "surge:zone:"
 
+_dirty_rider_order_caches: set[str] = set()
+
+
+def mark_rider_orders_cache_dirty(rider_id: str) -> None:
+    _dirty_rider_order_caches.add(rider_id)
+
+
+def is_rider_orders_cache_dirty(rider_id: str) -> bool:
+    return rider_id in _dirty_rider_order_caches
+
+
+def clear_rider_orders_cache_dirty(rider_id: str) -> None:
+    _dirty_rider_order_caches.discard(rider_id)
+
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     r = 6371.0
@@ -27,6 +41,7 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     dphi = math.radians(lat2 - lat1)
     dlambda = math.radians(lng2 - lng1)
     a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    a = min(1.0, max(0.0, a))
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
 
@@ -58,8 +73,12 @@ async def record_rider_location(
         "heading": str(heading if heading is not None else 0.0),
     }
 
+    # Redis GEOADD (Web Mercator EPSG:900913) rejects |lat| > 85.05112878
+    geo_lat = max(-85.051128, min(85.051128, lat))
+    geo_lng = max(-180.0, min(180.0, lng))
+
     async with redis.pipeline(transaction=False) as pipe:
-        pipe.geoadd(RIDERS_GEO_KEY, (lng, lat, rider_id))
+        pipe.geoadd(RIDERS_GEO_KEY, (geo_lng, geo_lat, rider_id))
         pipe.hset(meta_key, mapping=mapping)
         pipe.expire(meta_key, 3600)
         pipe.set(online_key, "1", ex=settings.rider_offline_seconds)
@@ -114,10 +133,12 @@ async def find_nearest_online_riders(
     Query Redis GEO index for riders within radius_km sorted by distance,
     filtering out riders whose 60s online TTL has expired.
     """
+    geo_lat = max(-85.051128, min(85.051128, lat))
+    geo_lng = max(-180.0, min(180.0, lng))
     results = await redis.geosearch(
         RIDERS_GEO_KEY,
-        longitude=lng,
-        latitude=lat,
+        longitude=geo_lng,
+        latitude=geo_lat,
         radius=radius_km,
         unit="km",
         sort="ASC",
@@ -253,6 +274,42 @@ async def get_rider_active_orders_cached(redis: Redis, rider_id: str) -> dict[st
     return result
 
 
+async def reconcile_rider_active_orders(
+    redis: Redis,
+    db: AsyncSession,
+    rider_id: str,
+) -> dict[str, dict[str, Any]]:
+    """Atomically rebuild rider:orders:{id} in Redis from PostgreSQL source of truth."""
+    res = await db.execute(
+        select(Order).where(
+            Order.rider_id == rider_id,
+            Order.status.in_(["READY", "PICKED_UP"]),
+        )
+    )
+    active_orders = res.scalars().all()
+    key = f"{RIDER_ORDERS_PREFIX}{rider_id}"
+    rebuilt: dict[str, dict[str, Any]] = {}
+
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.delete(key)
+        for order in active_orders:
+            meta = {
+                "status": order.status,
+                "pickup_lat": order.pickup_lat,
+                "pickup_lng": order.pickup_lng,
+                "dropoff_lat": order.dropoff_lat,
+                "dropoff_lng": order.dropoff_lng,
+            }
+            pipe.hset(key, order.id, json.dumps(meta))
+            rebuilt[order.id] = meta
+        if active_orders:
+            pipe.expire(key, 7200)
+        await pipe.execute()
+
+    clear_rider_orders_cache_dirty(rider_id)
+    return rebuilt
+
+
 async def should_sync_rider_db(redis: Redis, rider_id: str, interval_seconds: int = 30) -> bool:
     return bool(await redis.set(f"{RIDER_DBSYNC_PREFIX}{rider_id}", "1", nx=True, ex=interval_seconds))
 
@@ -286,6 +343,8 @@ def compute_eta_from_coords(
 
     if rider_loc is not None:
         raw_speed = float(rider_loc.get("speed_kmh") or default_speed_kmh)
+        if not math.isfinite(raw_speed):
+            raw_speed = default_speed_kmh
         speed_kmh = max(12.0, min(45.0, raw_speed))
         rlat = float(rider_loc["lat"])
         rlng = float(rider_loc["lng"])

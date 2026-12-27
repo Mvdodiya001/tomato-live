@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import time
 from datetime import UTC, datetime
 
@@ -18,6 +19,7 @@ from app.schemas import PaymentWebhookPayload
 from app.services.tracking import publish_order_event
 
 router = APIRouter(prefix="/api/payments", tags=["Payments"])
+logger = logging.getLogger("tomato.payments")
 
 
 def _parse_signature_header(sig_header: str) -> tuple[int, list[str]]:
@@ -40,6 +42,8 @@ def _parse_signature_header(sig_header: str) -> tuple[int, list[str]]:
             "INVALID_WEBHOOK_SIGNATURE",
             "X-Signature header must be formatted as 't=<unix_seconds>,v1=<hex_hmac>'",
         )
+    if len(timestamp_str) > 20:
+        raise AppError(401, "INVALID_WEBHOOK_SIGNATURE", "Invalid timestamp in X-Signature")
     try:
         timestamp = int(timestamp_str)
     except ValueError as exc:
@@ -82,6 +86,8 @@ async def payment_webhook(
         raise AppError(401, "INVALID_WEBHOOK_SIGNATURE", "Webhook signature verification failed")
 
     try:
+        if b"\x00" in raw_body:
+            raise ValueError("Null bytes are not permitted in webhook payload")
         parsed_json = json.loads(raw_body.decode("utf-8"))
         payload = PaymentWebhookPayload.model_validate(parsed_json)
     except Exception as exc:
@@ -187,19 +193,22 @@ async def payment_webhook(
     await db.commit()
 
     if status_changed:
-        redis = await get_redis()
-        await publish_order_event(
-            redis,
-            order.id,
-            "status_update",
-            {
-                "status": order.status,
-                "previous_status": previous_status,
-                "payment_status": order.payment_status,
-                "rider_id": order.rider_id,
-                "eta_minutes": None,
-            },
-        )
+        try:
+            redis = await get_redis()
+            await publish_order_event(
+                redis,
+                order.id,
+                "status_update",
+                {
+                    "status": order.status,
+                    "previous_status": previous_status,
+                    "payment_status": order.payment_status,
+                    "rider_id": order.rider_id,
+                    "eta_minutes": None,
+                },
+            )
+        except Exception:
+            logger.exception("Failed to publish payment status_update for order %s", order.id)
 
     return {
         "received": True,

@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     webhook_rate_limit_per_minute: int = 6000
     auth_rate_limit_per_minute: int = 20
     ai_support_rate_limit_per_minute: int = 30
+    trusted_proxy_cidrs: str = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
     # Timeouts, Observability & Resilience
     db_statement_timeout_ms: int = 10000

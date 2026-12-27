@@ -25,6 +25,8 @@ from app.services.geo import (
     get_rider_active_orders_cached,
     get_rider_live_location,
     is_rider_online,
+    is_rider_orders_cache_dirty,
+    reconcile_rider_active_orders,
     record_rider_location,
     should_sync_rider_db,
 )
@@ -78,7 +80,8 @@ async def update_rider_location(
 
     # Verify rider exists in Postgres (cached in Redis to keep hot path fast) so admins cannot seed phantom riders
     exists_key = f"{RIDER_EXISTS_PREFIX}{rider_id}"
-    if not await redis.exists(exists_key):
+    cold_cache = not await redis.exists(exists_key)
+    if cold_cache:
         rider_exists = (await db.execute(select(Rider.id).where(Rider.id == rider_id))).scalar_one_or_none()
         if rider_exists is None:
             raise AppError(404, "RIDER_NOT_FOUND", f"Rider '{rider_id}' not found")
@@ -105,8 +108,11 @@ async def update_rider_location(
         await db.commit()
         db_synced = True
 
-    # Broadcast live location & updated ETA to active orders from Redis cache (zero SELECT per ping)
-    active_orders = await get_rider_active_orders_cached(redis, rider_id)
+    # Re-hydrate rider:orders cache on cold Redis, periodic DB sync, or after a prior dual-write error
+    if cold_cache or db_synced or is_rider_orders_cache_dirty(rider_id):
+        active_orders = await reconcile_rider_active_orders(redis, db, rider_id)
+    else:
+        active_orders = await get_rider_active_orders_cached(redis, rider_id)
     for order_id, meta in active_orders.items():
         eta = compute_eta_from_coords(
             status=meta["status"],
@@ -139,7 +145,7 @@ async def update_rider_location(
 async def get_rider_offers(
     rider_id: str,
     limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=100_000),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> RiderOffersResponse:

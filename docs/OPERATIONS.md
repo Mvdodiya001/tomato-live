@@ -58,6 +58,7 @@ Manual rollback at any time:
       }
   }
   ```
+- **Proxy Trust Scoping:** Both `TRUSTED_PROXY_CIDRS` (`app/middleware.py`) and Uvicorn `--forwarded-allow-ips` (`Dockerfile`) are scoped to loopback and private Docker networks (`127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`) so spoofed leftmost `X-Forwarded-For` headers cannot bypass rate limiting behind Caddy.
 - **Independent Container Healthchecks:** All 4 Compose services (`api`, `worker`, `postgres`, `redis`) report healthy independently:
   - `api`: HTTP probe to `http://127.0.0.1:8000/api/health/live`
   - `worker`: TCP socket probe to `redis:6379` (overrides the inherited API image healthcheck)
@@ -66,6 +67,9 @@ Manual rollback at any time:
 
 ## 6. Live E2E & Load Testing
 ```bash
+# Full automated suite: 73 tests across 13 suites (incl. chaos, OWASP security, AI red-team & Schemathesis OpenAPI fuzzing)
+.venv/bin/ruff check app tests scripts && .venv/bin/pytest -v
+
 # 10-point live HTTPS E2E check (health/readiness/metrics, RBAC, webhooks, dispatch race, SSE ETA, AI support, surge)
 .venv/bin/python scripts/live_e2e_check.py --base-url https://tomato.161.118.188.165.sslip.io
 

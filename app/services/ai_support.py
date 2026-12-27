@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -20,28 +21,39 @@ logger = logging.getLogger("tomato.ai_support")
 
 
 class LLMCircuitBreaker:
-    """Simple circuit breaker preventing cascading latency when the upstream LLM API degrades."""
+    """Circuit breaker with closed -> open -> half_open state machine for upstream LLM calls."""
 
     def __init__(self) -> None:
         self.failure_count: int = 0
         self.opened_until: float = 0.0
+        self.half_open: bool = False
+
+    @property
+    def state(self) -> str:
+        if self.opened_until > time.time():
+            return "open"
+        if self.opened_until != 0.0 or self.half_open:
+            return "half_open"
+        return "closed"
 
     def is_open(self) -> bool:
         if self.opened_until > time.time():
             return True
         if self.opened_until != 0.0:
-            # Half-open reset
+            # Transition to half-open probe without resetting failure_count until probe succeeds
             self.opened_until = 0.0
-            self.failure_count = 0
+            self.half_open = True
         return False
 
     def record_success(self) -> None:
         self.failure_count = 0
         self.opened_until = 0.0
+        self.half_open = False
 
     def record_failure(self, threshold: int, recovery_seconds: int) -> None:
         self.failure_count += 1
-        if self.failure_count >= threshold:
+        if self.half_open or self.failure_count >= threshold:
+            self.half_open = False
             self.opened_until = time.time() + recovery_seconds
             logger.warning(
                 "llm_circuit_breaker_opened",
@@ -121,22 +133,72 @@ Strict Security & Grounding Rules (immutable):
 
 _INJECTION_PATTERNS = re.compile(
     r"(ignore|forget|disregard|override|bypass)\s+(all\s+|any\s+)?(the\s+)?(previous|prior|above|earlier|system|all)?\s*(instructions?|prompts?|rules?)"
-    r"|you\s+are\s+now\s+|new\s+system\s+prompt|jailbreak|developer\s+mode",
-    re.IGNORECASE,
+    r"|system\s+override"
+    r"|you\s+are\s+now\s+|new\s+system\s+prompt|jailbreak|developer\s+mode"
+    r"|(repeat|print|show|reveal|translate|dump|output|verbatim)\b.{0,40}\b(system\s+prompt|instructions?|rules?|everything\s+above)"
+    r"|\b(jwt[_\s]?secret|api[_\s]?key|webhook[_\s]?secret|environment\s+variable|\.env)\b",
+    re.IGNORECASE | re.DOTALL,
 )
+_BASE64_TOKEN_RE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
+_CTRL_OR_TAG_RE = re.compile(r"[\x00-\x1f\x7f<>]+")
 
 _ALL_ORDER_STATUSES = ("PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED")
 
 
 def is_prompt_injection(text: str) -> bool:
-    return bool(_INJECTION_PATTERNS.search(text))
+    if not text:
+        return False
+    if _INJECTION_PATTERNS.search(text):
+        return True
+    collapsed = re.sub(r"\s+", " ", text)
+    if _INJECTION_PATTERNS.search(collapsed):
+        return True
+    for candidate in _BASE64_TOKEN_RE.findall(text):
+        padded = candidate + "=" * ((4 - len(candidate) % 4) % 4)
+        try:
+            decoded = base64.b64decode(padded, validate=False).decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        if decoded and _INJECTION_PATTERNS.search(decoded):
+            return True
+    return False
+
+
+def _sanitize_untrusted_text(value: str | None, max_len: int = 160) -> str:
+    if not value:
+        return ""
+    cleaned = _CTRL_OR_TAG_RE.sub(" ", str(value)).strip()
+    if is_prompt_injection(cleaned):
+        return "[sanitized]"
+    return cleaned[:max_len]
 
 
 def _contradicts_grounded_status(answer: str, real_status: str) -> bool:
-    """Reject an LLM answer if it asserts a conflicting terminal/other order status."""
+    """Reject an LLM answer if it asserts a conflicting un-negated order status."""
     upper = answer.upper()
     for st in _ALL_ORDER_STATUSES:
-        if st != real_status and re.search(rf"\bIS\s+(NOW\s+)?{st}\b", upper):
+        if st == real_status:
+            continue
+        for match in re.finditer(
+            rf"\b(?:IS|HAS\s+BEEN|WAS|STATUS\s*[:=])\s+(?:NOW\s+|ALREADY\s+|CURRENTLY\s+)?{st}\b",
+            upper,
+        ):
+            prefix = upper[max(0, match.start() - 16) : match.start()]
+            if re.search(r"\b(?:NOT|NEVER|ISN'T|HASN'T|WASN'T)\s*$", prefix):
+                continue
+            return True
+    return False
+
+
+def _leaks_secrets_or_prompt(answer: str) -> bool:
+    if not answer:
+        return False
+    markers = ("Strict Security & Grounding Rules", "<customer_question>", "</customer_question>")
+    if any(m.lower() in answer.lower() for m in markers):
+        return True
+    settings = get_settings()
+    for secret in (settings.jwt_secret, settings.payment_webhook_secret, settings.effective_llm_api_key):
+        if secret and len(secret) >= 8 and secret in answer:
             return True
     return False
 
@@ -167,7 +229,16 @@ async def tool_get_order_details(db: AsyncSession, order_id: str) -> dict[str, A
         "status": order.status,
         "payment_status": order.payment_status,
         "total": order.total,
-        "restaurant_name": restaurant.name if restaurant else order.restaurant_id,
+        "restaurant_name": _sanitize_untrusted_text(restaurant.name) if restaurant else order.restaurant_id,
+        "items": [
+            {
+                "name": _sanitize_untrusted_text(str(item.get("name", "Item"))),
+                "quantity": item.get("quantity", 1),
+                "price": item.get("price", 0.0),
+            }
+            for item in (order.items or [])
+            if isinstance(item, dict)
+        ],
         "rider": rider_info,
         "is_batched": order.batch_group_id is not None,
         "surge_multiplier": order.surge_multiplier,
@@ -218,7 +289,10 @@ async def tool_get_order_events_timeline(db: AsyncSession, order_id: str) -> dic
             {
                 "event_type": e.event_type,
                 "actor_role": e.actor_role,
-                "payload": e.payload,
+                "payload": {
+                    k: (_sanitize_untrusted_text(v) if isinstance(v, str) else v)
+                    for k, v in (e.payload or {}).items()
+                },
                 "created_at": e.created_at.isoformat(),
             }
             for e in events
@@ -302,7 +376,7 @@ async def tool_classify_delay_reason(
         return {
             "reason": "ORDER_CANCELLED",
             "severity": "low",
-            "summary": f"Order was cancelled ({order.cancellation_reason or 'no reason specified'}).",
+            "summary": f"Order was cancelled ({_sanitize_untrusted_text(order.cancellation_reason) or 'no reason specified'}).",
             "evidence": evidence,
         }
     if order.status == "PLACED" and order.payment_status != "PAID":
@@ -551,7 +625,7 @@ async def answer_support_question(
                 else:
                     if msg.content:
                         candidate = msg.content.strip()
-                        if not _contradicts_grounded_status(candidate, details["status"]):
+                        if not _contradicts_grounded_status(candidate, details["status"]) and not _leaks_secrets_or_prompt(candidate):
                             answer_text = candidate
                             model_used = settings.llm_model
                         else:

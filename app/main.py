@@ -6,13 +6,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.auth import hash_password
+from app.auth import hash_password_async
 from app.config import get_settings
 from app.database import close_db, get_session_factory, init_db
 from app.errors import register_exception_handlers
 from app.logging_config import configure_logging
 from app.metrics import ObservabilityMiddleware
-from app.middleware import RedisRateLimitMiddleware, SafeGZipMiddleware
+from app.middleware import NullByteGuardMiddleware, RedisRateLimitMiddleware, SafeGZipMiddleware
 from app.models import Restaurant, Rider, User
 from app.redis_client import close_redis, get_arq_pool, get_redis
 from app.routers import auth, dispatch, orders, payments, riders, support
@@ -39,7 +39,7 @@ async def seed_default_accounts() -> None:
             exists = (await db.execute(select(User.id).where(User.email == email))).scalar_one_or_none()
             if exists is not None:
                 continue
-            user = User(email=email, password_hash=hash_password(raw_pw), role=role, name=name)
+            user = User(email=email, password_hash=await hash_password_async(raw_pw), role=role, name=name)
             db.add(user)
             try:
                 await db.flush()
@@ -93,6 +93,7 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(SafeGZipMiddleware, minimum_size=500)
     app.add_middleware(RedisRateLimitMiddleware)
+    app.add_middleware(NullByteGuardMiddleware)
     app.add_middleware(ObservabilityMiddleware)
     register_exception_handlers(app)
 

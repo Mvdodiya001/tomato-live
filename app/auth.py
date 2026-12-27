@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
@@ -39,6 +40,16 @@ def verify_password(password: str, password_hash: str) -> bool:
     return False
 
 
+async def hash_password_async(password: str) -> str:
+    """Run CPU-heavy Argon2id hashing off the asyncio event loop."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password: str, password_hash: str) -> bool:
+    """Run CPU-heavy Argon2id/bcrypt verification off the asyncio event loop."""
+    return await asyncio.to_thread(verify_password, password, password_hash)
+
+
 def create_access_token(user_id: str, role: str, email: str) -> str:
     settings = get_settings()
     now = datetime.now(UTC)
@@ -55,7 +66,12 @@ def create_access_token(user_id: str, role: str, email: str) -> str:
 def decode_access_token(token: str) -> dict:
     settings = get_settings()
     try:
-        return jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+        return jwt.decode(
+            token,
+            settings.jwt_secret,
+            algorithms=[settings.jwt_algorithm],
+            options={"require": ["sub", "exp"]},
+        )
     except jwt.ExpiredSignatureError as exc:
         raise AppError(401, "TOKEN_EXPIRED", "Authentication token has expired") from exc
     except jwt.InvalidTokenError as exc:

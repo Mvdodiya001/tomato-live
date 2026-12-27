@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -21,6 +23,7 @@ from app.services.geo import (
     cache_rider_active_order,
     compute_order_eta_minutes,
     get_rider_live_location,
+    mark_rider_orders_cache_dirty,
     record_demand_ping,
     remove_rider_active_order,
 )
@@ -286,6 +289,8 @@ async def update_order_status(
                 },
             )
     except Exception:
+        if order.rider_id:
+            mark_rider_orders_cache_dirty(order.rider_id)
         logger.exception("Post-commit Redis notification failed for order %s", order.id)
 
     # M4: Enqueue async dispatch job when order becomes READY (never dispatch inside HTTP)
@@ -335,17 +340,18 @@ async def track_order_sse(
         sent += 1
         if max_events is not None and sent >= max_events:
             return
-        async for event in subscribe_order_events(redis, order_id, keepalive_seconds=15.0):
-            if await request.is_disconnected():
-                break
-            if event is None:
-                yield ": keepalive\n\n"
-            else:
-                ev_name = event.get("event", "update")
-                yield f"event: {ev_name}\ndata: {json.dumps(event)}\n\n"
-                sent += 1
-                if max_events is not None and sent >= max_events:
+        async with contextlib.aclosing(subscribe_order_events(redis, order_id, keepalive_seconds=15.0)) as events:
+            async for event in events:
+                if await request.is_disconnected():
                     break
+                if event is None:
+                    yield ": keepalive\n\n"
+                else:
+                    ev_name = event.get("event", "update")
+                    yield f"event: {ev_name}\ndata: {json.dumps(event)}\n\n"
+                    sent += 1
+                    if max_events is not None and sent >= max_events:
+                        break
 
     return StreamingResponse(
         event_stream(),
@@ -411,11 +417,39 @@ async def track_order_ws(
         }
     )
 
+    async def _forward_events() -> None:
+        try:
+            async with contextlib.aclosing(subscribe_order_events(redis, order_id, keepalive_seconds=20.0)) as events:
+                async for event in events:
+                    if event is None:
+                        await websocket.send_json({"event": "ping"})
+                    else:
+                        await websocket.send_json(event)
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            return
+
+    async def _wait_disconnect() -> None:
+        try:
+            while True:
+                msg = await websocket.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    return
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            return
+
+    forward_task = asyncio.create_task(_forward_events())
+    disconnect_task = asyncio.create_task(_wait_disconnect())
     try:
-        async for event in subscribe_order_events(redis, order_id, keepalive_seconds=20.0):
-            if event is None:
-                await websocket.send_json({"event": "ping"})
-            else:
-                await websocket.send_json(event)
-    except WebSocketDisconnect:
-        return
+        _done, pending = await asyncio.wait(
+            {forward_task, disconnect_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    except (WebSocketDisconnect, asyncio.CancelledError):
+        for task in (forward_task, disconnect_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(forward_task, disconnect_task, return_exceptions=True)

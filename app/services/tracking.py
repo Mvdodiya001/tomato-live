@@ -42,7 +42,7 @@ async def subscribe_order_events(
         while True:
             try:
                 message = await asyncio.wait_for(
-                    pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0),
+                    pubsub.get_message(ignore_subscribe_messages=True, timeout=0.2),
                     timeout=keepalive_seconds,
                 )
             except TimeoutError:
@@ -61,5 +61,11 @@ async def subscribe_order_events(
                     except json.JSONDecodeError:
                         continue
     finally:
-        await pubsub.unsubscribe(channel)
-        await pubsub.aclose()
+        try:
+            await asyncio.shield(pubsub.unsubscribe(channel))
+        except BaseException:
+            pass
+        try:
+            await asyncio.shield(pubsub.aclose())
+        except BaseException:
+            pass
