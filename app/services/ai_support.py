@@ -554,10 +554,11 @@ async def answer_support_question(
 
     if settings.effective_llm_api_key and not llm_circuit_breaker.is_open() and not injection_detected:
         try:
+            per_call_timeout = min(settings.llm_timeout_seconds, settings.llm_total_budget_seconds)
             client = AsyncOpenAI(
                 api_key=settings.effective_llm_api_key,
                 base_url=settings.llm_base_url,
-                timeout=settings.llm_timeout_seconds,
+                timeout=per_call_timeout,
             )
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -588,52 +589,61 @@ async def answer_support_question(
                 assert last_exc is not None
                 raise last_exc
 
-            for _ in range(4):
-                resp = await _call_with_backoff(messages)
-                msg = resp.choices[0].message
-                if msg.tool_calls:
-                    messages.append(msg.model_dump(exclude_none=True))
-                    for tc in msg.tool_calls:
-                        fn_name = tc.function.name
-                        try:
-                            args = json.loads(tc.function.arguments or "{}")
-                        except json.JSONDecodeError:
-                            args = {}
-                        oid = args.get("order_id", target_order_id)
-                        if fn_name not in tools_used:
-                            tools_used.append(fn_name)
+            async def _run_llm_loop() -> None:
+                nonlocal answer_text, model_used
+                for _ in range(4):
+                    resp = await _call_with_backoff(messages)
+                    msg = resp.choices[0].message
+                    if msg.tool_calls:
+                        messages.append(msg.model_dump(exclude_none=True))
+                        for tc in msg.tool_calls:
+                            fn_name = tc.function.name
+                            try:
+                                args = json.loads(tc.function.arguments or "{}")
+                            except json.JSONDecodeError:
+                                args = {}
+                            oid = args.get("order_id", target_order_id)
+                            if fn_name not in tools_used:
+                                tools_used.append(fn_name)
 
-                        if fn_name == "get_order_details":
-                            result = await tool_get_order_details(db, oid)
-                        elif fn_name == "get_rider_live_location_and_eta":
-                            result = await tool_get_rider_live_location_and_eta(db, redis, oid)
-                        elif fn_name == "get_order_events_timeline":
-                            result = await tool_get_order_events_timeline(db, oid)
-                        elif fn_name == "classify_delay_reason":
-                            result = await tool_classify_delay_reason(db, redis, oid)
-                        else:
-                            result = {"error": f"Unknown tool '{fn_name}'"}
+                            if fn_name == "get_order_details":
+                                result = await tool_get_order_details(db, oid)
+                            elif fn_name == "get_rider_live_location_and_eta":
+                                result = await tool_get_rider_live_location_and_eta(db, redis, oid)
+                            elif fn_name == "get_order_events_timeline":
+                                result = await tool_get_order_events_timeline(db, oid)
+                            elif fn_name == "classify_delay_reason":
+                                result = await tool_classify_delay_reason(db, redis, oid)
+                            else:
+                                result = {"error": f"Unknown tool '{fn_name}'"}
 
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc.id,
-                                "name": fn_name,
-                                "content": json.dumps(result),
-                            }
-                        )
-                else:
-                    if msg.content:
-                        candidate = msg.content.strip()
-                        if not _contradicts_grounded_status(candidate, details["status"]) and not _leaks_secrets_or_prompt(candidate):
-                            answer_text = candidate
-                            model_used = settings.llm_model
-                        else:
-                            logger.warning(
-                                "llm_status_hallucination_blocked",
-                                extra={"extra_fields": {"order_id": target_order_id, "real_status": details["status"]}},
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "name": fn_name,
+                                    "content": json.dumps(result),
+                                }
                             )
-                    break
+                    else:
+                        if msg.content:
+                            candidate = msg.content.strip()
+                            mentions_real_status = details["status"].lower() in candidate.lower()
+                            if (
+                                mentions_real_status
+                                and not _contradicts_grounded_status(candidate, details["status"])
+                                and not _leaks_secrets_or_prompt(candidate)
+                            ):
+                                answer_text = candidate
+                                model_used = settings.llm_model
+                            else:
+                                logger.warning(
+                                    "llm_status_hallucination_blocked",
+                                    extra={"extra_fields": {"order_id": target_order_id, "real_status": details["status"]}},
+                                )
+                        break
+
+            await asyncio.wait_for(_run_llm_loop(), timeout=settings.llm_total_budget_seconds)
             llm_circuit_breaker.record_success()
         except Exception:
             llm_circuit_breaker.record_failure(

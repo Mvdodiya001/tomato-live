@@ -1,4 +1,6 @@
+import asyncio
 import base64
+import time
 import uuid
 from types import SimpleNamespace
 
@@ -257,5 +259,51 @@ async def test_full_llm_circuit_breaker_state_machine(client: AsyncClient, monke
         assert llm_circuit_breaker.state == "closed"
     finally:
         monkeypatch.delenv("LLM_API_KEY", raising=False)
+        get_settings.cache_clear()
+        llm_circuit_breaker.record_success()
+
+
+@pytest.mark.asyncio
+async def test_ai_support_enforces_total_llm_budget_and_falls_back_fast(client: AsyncClient, monkeypatch):
+    actors = (
+        await client.post(
+            "/api/eval/actors",
+            json={"riders": 0, "restaurants": 1, "customers": 1, "near": {"lat": 12.97, "lng": 77.59}},
+        )
+    ).json()
+    cust, rest = actors["customers"][0], actors["restaurants"][0]
+    order_id = (
+        await client.post(
+            "/api/orders",
+            headers={"Authorization": f"Bearer {cust['token']}"},
+            json={"restaurant_id": rest["id"], "total": 180.0},
+        )
+    ).json()["id"]
+
+    async def _slow_llm(**_kwargs):
+        await asyncio.sleep(5.0)
+        raise AssertionError("Should have timed out under total budget")
+
+    monkeypatch.setenv("LLM_API_KEY", "fake-slow-key")
+    monkeypatch.setenv("LLM_TOTAL_BUDGET_SECONDS", "0.3")
+    get_settings.cache_clear()
+    llm_circuit_breaker.record_success()
+    monkeypatch.setattr(ai_support, "AsyncOpenAI", lambda **_kw: _FakeOpenAI(_slow_llm))
+    try:
+        t0 = time.perf_counter()
+        resp = await client.post(
+            "/api/support/ask",
+            headers={"Authorization": f"Bearer {cust['token']}"},
+            json={"order_id": order_id, "question": "Where is my order?"},
+        )
+        elapsed = time.perf_counter() - t0
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["grounded_status"] == "PLACED"
+        assert body["model_used"] == "grounded-tool-synthesizer"
+        assert elapsed < 1.5, f"Total LLM budget not enforced (elapsed={elapsed:.2f}s)"
+    finally:
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.delenv("LLM_TOTAL_BUDGET_SECONDS", raising=False)
         get_settings.cache_clear()
         llm_circuit_breaker.record_success()

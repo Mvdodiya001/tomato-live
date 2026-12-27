@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.meta.ai/v1"
     llm_model: str = "muse-spark-1.3"
     llm_timeout_seconds: float = 15.0
+    llm_total_budget_seconds: float = 10.0
 
     @property
     def effective_llm_api_key(self) -> str:
